@@ -1,9 +1,9 @@
 # backend/app/api/payments.py
 import asyncio
 import html
-import json
+import re
 import smtplib
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
@@ -11,6 +11,7 @@ from email import encoders
 
 import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from fpdf import FPDF
@@ -28,6 +29,9 @@ stripe.api_key = settings.STRIPE_SECRET_KEY
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
+EMAIL_RE = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
+POSTAL_RE = re.compile(r"^[A-Z]\d[A-Z]\d[A-Z]\d$")
+
 
 # ==========================================================================
 # 🛠️ OUTILS INTERNES
@@ -36,6 +40,14 @@ router = APIRouter(prefix="/payments", tags=["Payments"])
 def _safe(text) -> str:
     """fpdf 1.x n'accepte que le latin-1 : remplace les caractères non supportés."""
     return str(text if text is not None else "").encode("latin-1", "replace").decode("latin-1")
+
+
+def _extract_email(address: Optional[str]) -> Optional[str]:
+    """L'e-mail de l'acheteur est le dernier segment de l'adresse enregistrée qui contient « @ »."""
+    for part in reversed((address or "").split(",")):
+        if "@" in part:
+            return part.strip()
+    return None
 
 
 def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
@@ -145,47 +157,138 @@ def send_shipping_email(order: Order, recipient_email: str) -> None:
         print(f"⚠️ [LOGISTIQUE ERROR] Échec de la notification : {err}")
 
 
+async def _notify_paid(session: AsyncSession, order: Order) -> None:
+    """Envoie la facture PDF à l'acheteur. Un échec d'e-mail n'annule jamais la commande."""
+    recipient = _extract_email(order.shipping_address)
+    if not recipient:
+        return
+    snapshot = []
+    for item in order.items:
+        product = await session.get(Product, item.product_id)
+        snapshot.append(
+            {
+                "product_name": product.name if product else f"Article #{item.product_id}",
+                "price_snap": item.price_snap,
+                "quantity": item.quantity,
+            }
+        )
+    await asyncio.to_thread(native_send_email, order, snapshot, recipient)
+
+
+async def _finalize_paid_order(session: AsyncSession, intent) -> Tuple[Optional[Order], bool]:
+    """
+    Transforme une commande « En attente de paiement » en commande payée, une fois le paiement
+    confirmé par Stripe : vérifie le montant, retire le stock, passe le statut à PAID.
+    Sert à la fois à la page de confirmation et au webhook : appelable plusieurs fois sans risque
+    (la commande est verrouillée, la seconde exécution ne fait rien).
+
+    Renvoie (commande, vient_d_être_payée).
+    """
+    if intent["status"] != "succeeded":
+        return None, False
+
+    result = await session.exec(
+        select(Order).where(Order.stripe_payment_intent_id == intent["id"]).with_for_update()
+    )
+    order = result.first()
+    if order is None:
+        print(f"⚠️ Paiement {intent['id']} reçu sans commande associée")
+        return None, False
+
+    if order.status != OrderStatus.PENDING:
+        return order, False  # déjà traitée (payée, expédiée ou annulée)
+
+    # 🔎 Le montant réellement encaissé doit correspondre exactement à la commande
+    expected_cents = int(round(order.total_amount * 100))
+    if intent["amount_received"] != expected_cents or intent["currency"] != "cad":
+        print(f"🚨 Montant inattendu pour la commande {order.id} : vérification manuelle requise")
+        return order, False
+
+    # 📦 Contrôle et retrait du stock, avec verrou pour éviter de vendre deux fois la dernière pièce
+    needed: Dict[int, int] = {}
+    for item in order.items:
+        needed[item.variant_id] = needed.get(item.variant_id, 0) + item.quantity
+
+    variants: Dict[int, ProductVariant] = {}
+    shortage = False
+    for variant_id, quantity in needed.items():
+        variant = await session.get(ProductVariant, variant_id, with_for_update=True)
+        if variant is None or variant.stock < quantity:
+            shortage = True
+            break
+        variants[variant_id] = variant
+
+    if shortage:
+        # Plus de stock alors que le client a payé : remboursement automatique et annulation
+        try:
+            await asyncio.to_thread(stripe.Refund.create, payment_intent=intent["id"])
+            print(f"↩️ Remboursement automatique de {intent['id']} (stock épuisé)")
+        except Exception as refund_err:
+            print(f"🚨 REMBOURSEMENT MANUEL REQUIS pour {intent['id']} : {refund_err}")
+        order.status = OrderStatus.CANCELLED
+        session.add(order)
+        await session.commit()
+        return order, False
+
+    for variant_id, quantity in needed.items():
+        variants[variant_id].stock -= quantity
+    order.status = OrderStatus.PAID
+    session.add(order)
+    await session.commit()
+    return order, True
+
+
 # ==========================================================================
-# 💳 CAISSE
+# 💳 CAISSE EN DEUX TEMPS (le numéro de carte ne touche JAMAIS ce serveur : il va directement à Stripe)
+#   1. /create-payment-intent : valide le panier, crée la commande « en attente » et le paiement Stripe
+#   2. La vitrine confirme la carte auprès de Stripe (Stripe Elements)
+#   3. /confirm-order et /webhook : vérifient auprès de Stripe que l'argent est encaissé, puis valident la commande
 # ==========================================================================
 
 @router.post("/create-payment-intent")
-async def create_and_confirm_payment_intent(
+async def create_payment_intent(
     payload: Request,
     session: AsyncSession = Depends(get_async_session),
-    current_user: Optional[User] = Depends(get_optional_user),  # facultatif : les clients sans compte peuvent commander
+    current_user: Optional[User] = Depends(get_optional_user),  # facultatif : commande sans compte possible
 ):
-    # 🛑 Cette caisse confirme le paiement avec une carte de TEST (tok_visa).
-    # Elle ne doit donc jamais tourner avec une clé réelle (sk_live_...).
-    if not (settings.STRIPE_SECRET_KEY or "").startswith("sk_test_"):
-        raise HTTPException(
-            status_code=503,
-            detail="Paiement indisponible : la caisse est configurée pour le mode test Stripe uniquement.",
-        )
+    if not settings.STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Paiement indisponible : Stripe n'est pas configuré.")
 
     try:
         body = await payload.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Requête invalide")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Requête invalide")
 
-    province_code = body.get("province_code")
+    province_code = str(body.get("province_code") or "").strip()
     items = body.get("items") or []
-    customer_name = body.get("fullName", "Client Anonyme")
-    shipping_address = body.get("address", "Adresse de Livraison")
-    city = body.get("city", "Ville")
-    postal_code = body.get("postalCode", "H3B 1A7")
+    customer_name = str(body.get("fullName") or "").strip()
+    shipping_address = str(body.get("address") or "").strip()
+    city = str(body.get("city") or "").strip()
+    postal_code = re.sub(r"\s+", "", str(body.get("postalCode") or "")).upper()
     customer_email = str(body.get("email") or "").strip()
 
-    if not items:
+    if not items or not isinstance(items, list):
         raise HTTPException(status_code=400, detail="Le panier est vide")
+    if not province_code:
+        raise HTTPException(status_code=400, detail="La province est requise.")
+    if not customer_name or not shipping_address or not city:
+        raise HTTPException(status_code=400, detail="Nom, adresse et ville sont requis.")
+    if len(customer_name) > 100 or len(shipping_address) > 200 or len(city) > 100:
+        raise HTTPException(status_code=400, detail="Un des champs de livraison est trop long.")
+    if not POSTAL_RE.match(postal_code):
+        raise HTTPException(status_code=400, detail="Le code postal canadien doit comporter 6 caractères (ex : H3B1A7).")
+    if not EMAIL_RE.match(customer_email):
+        raise HTTPException(status_code=400, detail="Adresse courriel invalide.")
 
     # ---------- 1. Validation du panier (prix et stock lus côté serveur uniquement) ----------
     lines = []
-    reserved = {}
+    reserved: Dict[int, int] = {}
     subtotal = 0.0
 
     for item in items:
-        if not item.get("product_id") or not item.get("variant_id"):
+        if not isinstance(item, dict) or not item.get("product_id") or not item.get("variant_id"):
             raise HTTPException(status_code=400, detail="Article invalide dans le panier")
         try:
             quantity = int(item.get("quantity", 1))
@@ -198,8 +301,7 @@ async def create_and_confirm_payment_intent(
         if not product or not product.is_active:
             raise HTTPException(status_code=404, detail="Produit introuvable")
 
-        # Verrou de ligne : évite que deux commandes simultanées vendent le même stock
-        variant = await session.get(ProductVariant, item.get("variant_id"), with_for_update=True)
+        variant = await session.get(ProductVariant, item.get("variant_id"))
         if not variant or getattr(variant, "product_id", product.id) != product.id:
             raise HTTPException(status_code=404, detail="Variante introuvable")
 
@@ -211,66 +313,49 @@ async def create_and_confirm_payment_intent(
         subtotal += product.price_cad * quantity
         lines.append({"product": product, "variant": variant, "quantity": quantity})
 
-    cart_snapshot = [
-        {
-            "product_name": line["product"].name,
-            "price_snap": line["product"].price_cad,
-            "quantity": line["quantity"],
-        }
-        for line in lines
-    ]
+    try:
+        tax_summary = calculate_order_taxes(subtotal, province_code)
+        total_with_tax = float(tax_summary["total_with_tax"])
+        tax_amount = float(tax_summary["tps_amount"] + tax_summary["tvp_amount"] + tax_summary["tvh_amount"])
+    except Exception as err:
+        print(f"⚠️ [TAXES ERROR] province={province_code} : {err}")
+        raise HTTPException(status_code=400, detail="Province non prise en charge.")
 
-    tax_summary = calculate_order_taxes(subtotal, province_code)
-    total_with_tax = tax_summary["total_with_tax"]
     amount_in_cents = int(round(total_with_tax * 100))
     if amount_in_cents < 50:  # minimum Stripe : 0,50 CAD
         raise HTTPException(status_code=400, detail="Montant de commande trop faible")
 
-    items_metadata = [
-        {"v_id": line["variant"].id, "qty": line["quantity"]} for line in lines
-    ]
-
-    # ---------- 2. Paiement Stripe (appel bloquant exécuté hors de la boucle asynchrone) ----------
+    # ---------- 2. Paiement Stripe (non confirmé : la carte sera saisie dans le navigateur) ----------
     try:
         intent = await asyncio.to_thread(
             stripe.PaymentIntent.create,
             amount=amount_in_cents,
             currency="cad",
-            payment_method_data={"type": "card", "card": {"token": "tok_visa"}},
-            confirm=True,
             automatic_payment_methods={"enabled": True, "allow_redirects": "never"},
-            metadata={
-                "province_code": str(province_code),
-                "subtotal": str(subtotal),
-                "cart_items_json": json.dumps(items_metadata),
-            },
+            description="Commande L'Atelier Kamershoes Canada",
+            metadata={"province_code": province_code},
         )
     except stripe.StripeError as err:
         await session.rollback()
         print(f"⚠️ [STRIPE ERROR] {err}")
-        message = getattr(err, "user_message", None) or "Le paiement a été refusé."
-        raise HTTPException(status_code=402, detail=message)
+        raise HTTPException(status_code=502, detail="Le service de paiement est momentanément indisponible.")
 
-    if intent.status != "succeeded":
-        await session.rollback()
-        raise HTTPException(status_code=402, detail="Le paiement n'a pas abouti.")
-
-    # ---------- 3. Enregistrement de la commande ----------
+    # ---------- 3. Commande « en attente de paiement » liée à ce paiement ----------
     try:
         new_order = Order(
             user_id=current_user.id if current_user else None,
             total_amount=total_with_tax,
-            tax_amount=tax_summary["tps_amount"] + tax_summary["tvp_amount"] + tax_summary["tvh_amount"],
+            tax_amount=tax_amount,
             province_code=province_code,
             shipping_address=f"{customer_name}, {shipping_address}, {city}, {postal_code}, {customer_email}",
-            status=OrderStatus.PAID,
+            status=OrderStatus.PENDING,
             tracking_number=None,
+            stripe_payment_intent_id=intent["id"],
         )
         session.add(new_order)
         await session.flush()
 
         for line in lines:
-            line["variant"].stock = max(0, line["variant"].stock - line["quantity"])
             session.add(
                 OrderItem(
                     order_id=new_order.id,
@@ -280,30 +365,68 @@ async def create_and_confirm_payment_intent(
                     price_snap=line["product"].price_cad,
                 )
             )
-
         await session.commit()
     except Exception as err:
         await session.rollback()
-        print(f"⚠️ [DB ERROR] Commande non enregistrée après paiement : {err}")
-        # Le client a été débité mais la commande n'existe pas : on tente le remboursement
+        print(f"⚠️ [DB ERROR] Commande en attente non enregistrée : {err}")
         try:
-            await asyncio.to_thread(stripe.Refund.create, payment_intent=intent.id)
-            print(f"↩️ Remboursement automatique effectué pour {intent.id}")
-        except Exception as refund_err:
-            print(f"🚨 REMBOURSEMENT MANUEL REQUIS pour {intent.id} : {refund_err}")
+            await asyncio.to_thread(stripe.PaymentIntent.cancel, intent["id"])
+        except Exception as cancel_err:
+            print(f"⚠️ Annulation du paiement {intent['id']} impossible : {cancel_err}")
+        raise HTTPException(status_code=503, detail="Service temporairement indisponible. Réessayez dans un instant.")
+
+    return {
+        "client_secret": intent["client_secret"],
+        "payment_intent_id": intent["id"],
+        "total_to_pay_cad": total_with_tax,
+    }
+
+
+class ConfirmOrderPayload(BaseModel):
+    payment_intent_id: str = Field(min_length=3, max_length=100)
+
+
+@router.post("/confirm-order")
+async def confirm_order(
+    body: ConfirmOrderPayload,
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Appelée par la vitrine juste après le paiement. Interroge Stripe directement : le serveur ne croit
+    jamais le navigateur sur le fait qu'un paiement a réussi. Sans danger si le webhook est passé avant.
+    """
+    try:
+        intent = await asyncio.to_thread(stripe.PaymentIntent.retrieve, body.payment_intent_id)
+    except stripe.StripeError:
+        raise HTTPException(status_code=404, detail="Paiement introuvable.")
+
+    if intent["status"] != "succeeded":
+        raise HTTPException(status_code=402, detail="Le paiement n'a pas abouti.")
+
+    try:
+        order, newly_paid = await _finalize_paid_order(session, intent)
+    except Exception as err:
+        await session.rollback()
+        print(f"💥 [FINALISATION] {err}")
+        raise HTTPException(status_code=503, detail="Service temporairement indisponible. Réessayez dans un instant.")
+
+    if order is None:
+        raise HTTPException(status_code=404, detail="Commande introuvable pour ce paiement.")
+    if order.status == OrderStatus.CANCELLED:
         raise HTTPException(
-            status_code=500,
-            detail="Une erreur est survenue lors de l'enregistrement de la commande. Contactez-nous si vous avez été débité.",
+            status_code=409,
+            detail="Un article n'est malheureusement plus disponible. Votre paiement a été remboursé.",
+        )
+    if order.status == OrderStatus.PENDING:
+        raise HTTPException(
+            status_code=409,
+            detail="Votre paiement est reçu et en cours de vérification. Nous vous contacterons par courriel.",
         )
 
-    # ---------- 4. Facture par e-mail ----------
-    # Envoyée avant la réponse : sur Vercel, les tâches d'arrière-plan peuvent être
-    # coupées une fois la réponse envoyée. L'échec de l'e-mail n'annule pas la commande.
-    if "@" in customer_email:
-        await asyncio.to_thread(native_send_email, new_order, cart_snapshot, customer_email)
+    if newly_paid:
+        await _notify_paid(session, order)
 
-    print(f"💰 Commande enregistrée avec succès. ID: {new_order.id}")
-    return {"success": True, "status": intent.status, "total_to_pay_cad": total_with_tax}
+    return {"success": True, "order_id": order.id, "status": order.status.value}
 
 
 # ==========================================================================
@@ -345,6 +468,10 @@ async def ship_order_and_notify_client(
 
     if not db_order:
         raise HTTPException(status_code=404, detail="Cette facture de commande n'existe pas.")
+    if db_order.status == OrderStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Cette commande n'est pas encore payée : elle ne peut pas être expédiée.")
+    if db_order.status == OrderStatus.CANCELLED:
+        raise HTTPException(status_code=409, detail="Cette commande est annulée.")
 
     db_order.tracking_number = tracking_number
     db_order.status = OrderStatus.SHIPPED
@@ -359,10 +486,8 @@ async def ship_order_and_notify_client(
         final_recipient = frontend_email
 
     # Niveau 2 : e-mail enregistré dans l'adresse de livraison
-    if not final_recipient and db_order.shipping_address:
-        found = next((s for s in db_order.shipping_address.split(",") if "@" in s), None)
-        if found:
-            final_recipient = found.strip()
+    if not final_recipient:
+        final_recipient = _extract_email(db_order.shipping_address)
 
     # Niveau 3 : adresse de repli configurée
     if not final_recipient:
@@ -383,16 +508,34 @@ async def ship_order_and_notify_client(
 # ==========================================================================
 
 @router.post("/webhook", status_code=status.HTTP_200_OK)
-async def stripe_webhook(request: Request):
-    """Reçoit les événements Stripe. La signature est vérifiée avant toute acceptation."""
+async def stripe_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Reçoit les événements envoyés par Stripe. La signature est vérifiée avant toute action.
+    Filet de sécurité : valide la commande même si l'acheteur ferme son navigateur après avoir payé.
+    """
     if not settings.STRIPE_WEBHOOK_SECRET:
         raise HTTPException(status_code=503, detail="Webhook non configuré")
 
     raw_body = await request.body()
     signature = request.headers.get("stripe-signature", "")
     try:
-        stripe.Webhook.construct_event(raw_body, signature, settings.STRIPE_WEBHOOK_SECRET)
+        event = stripe.Webhook.construct_event(raw_body, signature, settings.STRIPE_WEBHOOK_SECRET)
     except Exception:
         raise HTTPException(status_code=400, detail="Signature invalide")
+
+    if event["type"] == "payment_intent.succeeded":
+        intent = event["data"]["object"]
+        try:
+            order, newly_paid = await _finalize_paid_order(session, intent)
+            if order is not None and newly_paid:
+                await _notify_paid(session, order)
+        except Exception as err:
+            await session.rollback()
+            print(f"💥 [WEBHOOK] Échec de la finalisation : {err}")
+            # Une erreur 500 demande à Stripe de renvoyer l'événement plus tard
+            raise HTTPException(status_code=500, detail="Traitement du webhook impossible.")
 
     return {"status": "success"}

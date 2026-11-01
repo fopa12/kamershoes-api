@@ -11,6 +11,7 @@ class OrderStatus(str, Enum):
     PAID = "Payé - En préparation à l'Atelier"
     SHIPPED = "Expédié - En cours de livraison"
     DELIVERED = "Livré"
+    CANCELLED = "Annulé"  # ex. stock épuisé entre l'ajout au panier et le paiement (remboursement automatique)
 
 
 class OrderBase(SQLModel):
@@ -28,6 +29,8 @@ class OrderBase(SQLModel):
         sa_type=SAEnum(OrderStatus, native_enum=False, length=50),
     )
     tracking_number: Optional[str] = Field(default=None)  # Numéro de suivi Postes Canada
+    # Identifiant du paiement Stripe (pi_...) : relie la commande à l'argent réellement encaissé
+    stripe_payment_intent_id: Optional[str] = Field(default=None, index=True)
 
     # ✅ FIX: datetime sans fuseau explicite pour éviter les erreurs PostgreSQL
     # "offset-naive vs offset-aware" avec la colonne timestamp.
