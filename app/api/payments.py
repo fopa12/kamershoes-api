@@ -78,6 +78,14 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
         pdf.cell(30, 7, f"{price * qty:.2f} $", border=1, align="C")
         pdf.ln()
 
+    # Livraison = total payé - taxes - articles (aucune colonne en base : les anciennes commandes affichent 0)
+    items_sum = sum(float(e.get("price_snap") or 0) * int(e.get("quantity") or 0) for e in cart_snapshot)
+    shipping = round(float(order.total_amount or 0) - float(order.tax_amount or 0) - items_sum, 2)
+    if shipping > 0.005:
+        pdf.cell(160, 7, "Livraison Postes Canada", border=1)
+        pdf.cell(30, 7, f"{shipping:.2f} $", border=1, align="C")
+        pdf.ln()
+
     pdf.ln(5)
     pdf.cell(160, 6, "Montant Total Collecte (Taxes incluses) :", align="R")
     pdf.cell(30, 6, f"{order.total_amount:.2f} $", border=1, align="C", ln=True)
@@ -238,51 +246,16 @@ async def _finalize_paid_order(session: AsyncSession, intent) -> Tuple[Optional[
     return order, True
 
 
-# ==========================================================================
-# 💳 CAISSE EN DEUX TEMPS (le numéro de carte ne touche JAMAIS ce serveur : il va directement à Stripe)
-#   1. /create-payment-intent : valide le panier, crée la commande « en attente » et le paiement Stripe
-#   2. La vitrine confirme la carte auprès de Stripe (Stripe Elements)
-#   3. /confirm-order et /webhook : vérifient auprès de Stripe que l'argent est encaissé, puis valident la commande
-# ==========================================================================
+def _shipping_fee() -> float:
+    """Frais de livraison fixes (Postes Canada), lus côté serveur : le navigateur ne peut pas les modifier."""
+    return round(max(float(settings.SHIPPING_FLAT_CAD or 0), 0.0), 2)
 
-@router.post("/create-payment-intent")
-async def create_payment_intent(
-    payload: Request,
-    session: AsyncSession = Depends(get_async_session),
-    current_user: Optional[User] = Depends(get_optional_user),  # facultatif : commande sans compte possible
-):
-    if not settings.STRIPE_SECRET_KEY:
-        raise HTTPException(status_code=503, detail="Paiement indisponible : Stripe n'est pas configuré.")
 
-    try:
-        body = await payload.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Requête invalide")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Requête invalide")
-
-    province_code = str(body.get("province_code") or "").strip()
-    items = body.get("items") or []
-    customer_name = str(body.get("fullName") or "").strip()
-    shipping_address = str(body.get("address") or "").strip()
-    city = str(body.get("city") or "").strip()
-    postal_code = re.sub(r"\s+", "", str(body.get("postalCode") or "")).upper()
-    customer_email = str(body.get("email") or "").strip()
-
+async def _validate_cart(session: AsyncSession, items) -> Tuple[list, float]:
+    """Valide le panier (prix et stock lus côté serveur uniquement). Renvoie (lignes, sous-total des articles)."""
     if not items or not isinstance(items, list):
         raise HTTPException(status_code=400, detail="Le panier est vide")
-    if not province_code:
-        raise HTTPException(status_code=400, detail="La province est requise.")
-    if not customer_name or not shipping_address or not city:
-        raise HTTPException(status_code=400, detail="Nom, adresse et ville sont requis.")
-    if len(customer_name) > 100 or len(shipping_address) > 200 or len(city) > 100:
-        raise HTTPException(status_code=400, detail="Un des champs de livraison est trop long.")
-    if not POSTAL_RE.match(postal_code):
-        raise HTTPException(status_code=400, detail="Le code postal canadien doit comporter 6 caractères (ex : H3B1A7).")
-    if not EMAIL_RE.match(customer_email):
-        raise HTTPException(status_code=400, detail="Adresse courriel invalide.")
 
-    # ---------- 1. Validation du panier (prix et stock lus côté serveur uniquement) ----------
     lines = []
     reserved: Dict[int, int] = {}
     subtotal = 0.0
@@ -313,8 +286,93 @@ async def create_payment_intent(
         subtotal += product.price_cad * quantity
         lines.append({"product": product, "variant": variant, "quantity": quantity})
 
+    return lines, subtotal
+
+
+# ==========================================================================
+# 💳 CAISSE EN DEUX TEMPS (le numéro de carte ne touche JAMAIS ce serveur : il va directement à Stripe)
+#   1. /create-payment-intent : valide le panier, crée la commande « en attente » et le paiement Stripe
+#   2. La vitrine confirme la carte auprès de Stripe (Stripe Elements)
+#   3. /confirm-order et /webhook : vérifient auprès de Stripe que l'argent est encaissé, puis valident la commande
+# ==========================================================================
+
+@router.post("/quote")
+async def quote_order(
+    payload: Request,
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Devis affiché dans la page de paiement : articles + livraison + taxes de la province."""
     try:
-        tax_summary = calculate_order_taxes(subtotal, province_code)
+        body = await payload.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Requête invalide")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Requête invalide")
+
+    province_code = str(body.get("province_code") or "").strip()
+    if not province_code:
+        raise HTTPException(status_code=400, detail="La province est requise.")
+
+    _, items_subtotal = await _validate_cart(session, body.get("items") or [])
+    shipping = _shipping_fee()
+
+    try:
+        tax_summary = calculate_order_taxes(items_subtotal + shipping, province_code)  # la livraison est taxée
+        tax_amount = float(tax_summary["tps_amount"] + tax_summary["tvp_amount"] + tax_summary["tvh_amount"])
+        total = float(tax_summary["total_with_tax"])
+    except Exception as err:
+        print(f"⚠️ [TAXES ERROR] province={province_code} : {err}")
+        raise HTTPException(status_code=400, detail="Province non prise en charge.")
+
+    return {
+        "items_subtotal": round(items_subtotal, 2),
+        "shipping": shipping,
+        "tax_amount": round(tax_amount, 2),
+        "total_with_tax": round(total, 2),
+    }
+
+
+@router.post("/create-payment-intent")
+async def create_payment_intent(
+    payload: Request,
+    session: AsyncSession = Depends(get_async_session),
+    current_user: Optional[User] = Depends(get_optional_user),  # facultatif : commande sans compte possible
+):
+    if not settings.STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Paiement indisponible : Stripe n'est pas configuré.")
+
+    try:
+        body = await payload.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Requête invalide")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Requête invalide")
+
+    province_code = str(body.get("province_code") or "").strip()
+    items = body.get("items") or []
+    customer_name = str(body.get("fullName") or "").strip()
+    shipping_address = str(body.get("address") or "").strip()
+    city = str(body.get("city") or "").strip()
+    postal_code = re.sub(r"\s+", "", str(body.get("postalCode") or "")).upper()
+    customer_email = str(body.get("email") or "").strip()
+
+    if not province_code:
+        raise HTTPException(status_code=400, detail="La province est requise.")
+    if not customer_name or not shipping_address or not city:
+        raise HTTPException(status_code=400, detail="Nom, adresse et ville sont requis.")
+    if len(customer_name) > 100 or len(shipping_address) > 200 or len(city) > 100:
+        raise HTTPException(status_code=400, detail="Un des champs de livraison est trop long.")
+    if not POSTAL_RE.match(postal_code):
+        raise HTTPException(status_code=400, detail="Le code postal canadien doit comporter 6 caractères (ex : H3B1A7).")
+    if not EMAIL_RE.match(customer_email):
+        raise HTTPException(status_code=400, detail="Adresse courriel invalide.")
+
+    # ---------- 1. Validation du panier (prix et stock lus côté serveur uniquement) ----------
+    lines, subtotal = await _validate_cart(session, items)
+    shipping = _shipping_fee()
+
+    try:
+        tax_summary = calculate_order_taxes(subtotal + shipping, province_code)  # la livraison est taxée
         total_with_tax = float(tax_summary["total_with_tax"])
         tax_amount = float(tax_summary["tps_amount"] + tax_summary["tvp_amount"] + tax_summary["tvh_amount"])
     except Exception as err:
@@ -333,7 +391,7 @@ async def create_payment_intent(
             currency="cad",
             automatic_payment_methods={"enabled": True, "allow_redirects": "never"},
             description="Commande L'Atelier Kamershoes Canada",
-            metadata={"province_code": province_code},
+            metadata={"province_code": province_code, "shipping_cad": f"{shipping:.2f}"},
         )
     except stripe.StripeError as err:
         await session.rollback()

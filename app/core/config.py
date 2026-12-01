@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""
 
+    # 🚚 Frais de livraison fixes (Postes Canada, boîte à tarif fixe), en dollars canadiens.
+    # Modifiable sans toucher au code : variable d'environnement SHIPPING_FLAT_CAD sur Vercel.
+    SHIPPING_FLAT_CAD: float = 24.99
+
     # Lit aussi un fichier .env local (jamais envoyé sur GitHub) et ignore les variables inconnues
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
