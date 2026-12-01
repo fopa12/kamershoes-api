@@ -22,6 +22,17 @@ router = APIRouter(prefix="/products", tags=["Products"])
 PURGE_CONFIRMATION = "PURGE-TOUT"
 
 
+# Nombre maximal de photos supplémentaires par article (en plus de la photo principale)
+MAX_GALLERY_PHOTOS = 8
+
+
+def _check_https_urls(urls: List[str]) -> None:
+    """Chaque photo doit être une adresse sécurisée (https://)."""
+    for url in urls:
+        if not isinstance(url, str) or not url.startswith("https://") or len(url) > 500:
+            raise HTTPException(status_code=400, detail="Chaque photo doit être une adresse commençant par https://")
+
+
 # ==========================================================================
 # 📝 SCHÉMAS DE MODIFICATION (tous les champs sont facultatifs : on n'envoie que ce qui change)
 # ==========================================================================
@@ -31,6 +42,9 @@ class ProductUpdate(BaseModel):
     description: Optional[str] = Field(None, max_length=1000)
     price_cad: Optional[float] = Field(None, gt=0)
     image_url: Optional[str] = Field(None, max_length=500)
+    gallery: Optional[List[str]] = Field(None, max_length=MAX_GALLERY_PHOTOS)  # photos supplémentaires
+    material: Optional[str] = Field(None, max_length=100)
+    origin: Optional[str] = Field(None, max_length=100)
     category: Optional[ProductCategory] = None  # "chaussures", "babouches" ou "sacs"
     is_active: Optional[bool] = None            # false = retiré de la vitrine
 
@@ -160,6 +174,11 @@ async def create_product(
     if product_in.price_cad <= 0:
         raise HTTPException(status_code=400, detail="Le prix doit être supérieur à zéro.")
 
+    gallery_in = product_in.gallery or []
+    if len(gallery_in) > MAX_GALLERY_PHOTOS:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_GALLERY_PHOTOS} photos supplémentaires par article.")
+    _check_https_urls(gallery_in)
+
     variants_in = product_in.variants or []
     for variant in variants_in:
         if variant.stock < 0:
@@ -171,6 +190,9 @@ async def create_product(
             description=product_in.description,
             price_cad=product_in.price_cad,
             image_url=product_in.image_url,
+            gallery=gallery_in,
+            material=(product_in.material or None),
+            origin=(product_in.origin or None),
             category=product_in.category,
             is_active=product_in.is_active,
         )
@@ -235,6 +257,13 @@ async def update_product(
     for field_name, value in data.items():
         if value is None:
             raise HTTPException(status_code=400, detail=f"Le champ « {field_name} » ne peut pas être vide.")
+
+    if "gallery" in data:
+        _check_https_urls(data["gallery"])
+    # Une matière ou une origine envoyée vide efface simplement la valeur
+    for optional_text in ("material", "origin"):
+        if optional_text in data and not data[optional_text].strip():
+            data[optional_text] = None
 
     image_url = data.get("image_url")
     if image_url and not image_url.startswith("https://"):

@@ -1,5 +1,6 @@
 from enum import Enum
 from typing import List, Optional
+from sqlalchemy import JSON
 from sqlalchemy import Enum as SAEnum
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -15,7 +16,12 @@ class ProductBase(SQLModel):
     name: str = Field(index=True, max_length=100)
     description: str = Field(max_length=1000)
     price_cad: float = Field(default=0.0)  # Prix affiché au Canada
-    image_url: str
+    image_url: str  # photo principale (la première de la galerie)
+    # 📸 Photos supplémentaires de l'article (adresses https), affichées après la photo principale
+    gallery: List[str] = Field(default_factory=list, sa_type=JSON)
+    # 🧵 Fiche détaillée (facultatif)
+    material: Optional[str] = Field(default=None, max_length=100)
+    origin: Optional[str] = Field(default=None, max_length=100)
     # 🎒 Tri automatique des articles.
     # Par défaut, SQLAlchemy enregistre le NOM de l'énumération (SHOES) et non sa valeur (chaussures).
     # values_callable + native_enum=False : la base contient les valeurs lisibles
