@@ -50,6 +50,36 @@ def _extract_email(address: Optional[str]) -> Optional[str]:
     return None
 
 
+def _fmt_rate(amount: float, base: float) -> str:
+    """Taux effectif en pourcentage, sans zéros inutiles (5 %, 9,975 %, 13 %)."""
+    if not base:
+        return ""
+    text = f"{amount / base * 100:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"{text} %"
+
+
+def _tax_lines(order: Order, taxable_base: float) -> list:
+    """
+    Détail des taxes de la commande : liste de (libellé, montant).
+    Recalculé avec les taux de la province ; si le résultat ne correspond pas au montant enregistré
+    sur la commande, on affiche une seule ligne « Taxes » avec le montant enregistré.
+    """
+    recorded = round(float(order.tax_amount or 0), 2)
+    try:
+        summary = calculate_order_taxes(taxable_base, order.province_code)
+        parts = [
+            ("TPS", float(summary["tps_amount"])),
+            ("TVQ" if order.province_code == "QC" else "TVP", float(summary["tvp_amount"])),
+            ("TVH", float(summary["tvh_amount"])),
+        ]
+        parts = [(name, round(amount, 2)) for name, amount in parts if amount > 0.004]
+        if abs(sum(amount for _, amount in parts) - recorded) <= 0.011:
+            return [(f"{name} ({_fmt_rate(amount, taxable_base)})", amount) for name, amount in parts]
+    except Exception as err:
+        print(f"⚠️ [FACTURE] détail des taxes indisponible : {err}")
+    return [("Taxes", recorded)] if recorded > 0 else []
+
+
 def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
     """Génère la facture PDF en mémoire."""
     pdf = FPDF()
@@ -58,9 +88,29 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
     pdf.cell(0, 10, "L'ATELIER KAMERSHOES CANADA", ln=True, align="C")
     pdf.set_font("Helvetica", "", 10)
     pdf.cell(0, 5, "Confections Artisanales de Maroquinerie de Luxe", ln=True, align="C")
-    pdf.cell(0, 5, _safe(f"Facture # ATK-00{order.id} | Province: {order.province_code}"), ln=True, align="C")
-    pdf.ln(10)
+    if settings.GST_HST_NUMBER:
+        pdf.cell(0, 5, _safe(f"N° TPS/TVH : {settings.GST_HST_NUMBER}"), ln=True, align="C")
+    if settings.QST_NUMBER:
+        pdf.cell(0, 5, _safe(f"N° TVQ : {settings.QST_NUMBER}"), ln=True, align="C")
+    pdf.ln(4)
 
+    # Numéro, date et destinataire (l'adresse enregistrée se termine par le courriel, qu'on n'imprime pas)
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(0, 6, _safe(f"FACTURE # ATK-00{order.id}"), ln=True)
+    pdf.set_font("Helvetica", "", 10)
+    created = getattr(order, "created_at", None)
+    if created:
+        try:
+            pdf.cell(0, 5, _safe(f"Date : {created.strftime('%Y-%m-%d')}"), ln=True)
+        except Exception:
+            pass
+    pdf.cell(0, 5, _safe(f"Province de livraison : {order.province_code}"), ln=True)
+    address_parts = [part.strip() for part in (order.shipping_address or "").split(",") if "@" not in part]
+    if address_parts:
+        pdf.cell(0, 5, _safe("Livre a : " + ", ".join(address_parts)), ln=True)
+    pdf.ln(6)
+
+    # Tableau des articles
     pdf.set_font("Helvetica", "B", 10)
     pdf.cell(110, 7, "Description", border=1)
     pdf.cell(30, 7, "Prix Unit.", border=1, align="C")
@@ -69,9 +119,11 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
     pdf.ln()
 
     pdf.set_font("Helvetica", "", 10)
+    items_sum = 0.0
     for entry in cart_snapshot:
         price = float(entry.get("price_snap") or 0)
         qty = int(entry.get("quantity") or 0)
+        items_sum += price * qty
         pdf.cell(110, 7, _safe(entry.get("product_name")), border=1)
         pdf.cell(30, 7, f"{price:.2f} $", border=1, align="C")
         pdf.cell(20, 7, str(qty), border=1, align="C")
@@ -79,16 +131,28 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
         pdf.ln()
 
     # Livraison = total payé - taxes - articles (aucune colonne en base : les anciennes commandes affichent 0)
-    items_sum = sum(float(e.get("price_snap") or 0) * int(e.get("quantity") or 0) for e in cart_snapshot)
-    shipping = round(float(order.total_amount or 0) - float(order.tax_amount or 0) - items_sum, 2)
-    if shipping > 0.005:
-        pdf.cell(160, 7, "Livraison Postes Canada", border=1)
-        pdf.cell(30, 7, f"{shipping:.2f} $", border=1, align="C")
-        pdf.ln()
+    total = round(float(order.total_amount or 0), 2)
+    shipping = max(round(total - float(order.tax_amount or 0) - items_sum, 2), 0.0)
+    taxable_base = round(items_sum + shipping, 2)
 
-    pdf.ln(5)
-    pdf.cell(160, 6, "Montant Total Collecte (Taxes incluses) :", align="R")
-    pdf.cell(30, 6, f"{order.total_amount:.2f} $", border=1, align="C", ln=True)
+    # Récapitulatif
+    pdf.ln(4)
+
+    def summary_row(label: str, amount: float, bold: bool = False) -> None:
+        pdf.set_font("Helvetica", "B" if bold else "", 10)
+        pdf.cell(160, 6, _safe(label), align="R")
+        pdf.cell(30, 6, f"{amount:.2f} $", border=1, align="C", ln=True)
+
+    summary_row("Sous-total des articles :", items_sum)
+    if shipping > 0.005:
+        summary_row("Livraison Postes Canada :", shipping)
+    for label, amount in _tax_lines(order, taxable_base):
+        summary_row(f"{label} :", amount)
+    summary_row("TOTAL PAYE (CAD) :", total, bold=True)
+
+    pdf.ln(6)
+    pdf.set_font("Helvetica", "", 8)
+    pdf.cell(0, 5, "Merci de votre confiance. Conservez cette facture pour vos dossiers.", ln=True, align="C")
 
     output = pdf.output(dest="S")
     if isinstance(output, str):  # fpdf 1.x renvoie une chaîne latin-1

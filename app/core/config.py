@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     # Modifiable sans toucher au code : variable d'environnement SHIPPING_FLAT_CAD sur Vercel.
     SHIPPING_FLAT_CAD: float = 24.99
 
+    # 🧾 Numéros d'inscription aux taxes, affichés sur les factures SEULEMENT s'ils sont renseignés
+    # (à ajouter dans les variables Vercel une fois votre entreprise inscrite).
+    GST_HST_NUMBER: str = ""   # numéro de TPS/TVH
+    QST_NUMBER: str = ""       # numéro de TVQ (Québec)
+
     # Lit aussi un fichier .env local (jamais envoyé sur GitHub) et ignore les variables inconnues
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
