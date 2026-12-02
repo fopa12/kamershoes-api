@@ -22,7 +22,7 @@ from app.models.product import Product, ProductVariant
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.user import User
 from app.core.db import get_async_session
-from app.api.deps import get_optional_user, get_current_admin  # 🔐 Dépendances RBAC
+from app.api.deps import get_optional_user, get_current_admin, get_current_user  # 🔐 Dépendances RBAC
 
 # 🔐 Clé Stripe lue depuis les variables d'environnement (jamais écrite dans le code)
 stripe.api_key = settings.STRIPE_SECRET_KEY
@@ -634,6 +634,34 @@ async def confirm_order(
         await _notify_paid(session, order)
 
     return {"success": True, "order_id": order.id, "status": order.status.value}
+
+
+class ClaimOrderPayload(BaseModel):
+    payment_intent_id: str = Field(min_length=3, max_length=100)
+
+
+@router.post("/claim-order")
+async def claim_order(
+    body: ClaimOrderPayload,
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Rattache à son compte une commande passée en invité, juste après l'achat.
+    Preuve de propriété : l'identifiant du paiement Stripe, que seul le navigateur de l'acheteur connaît.
+    Une commande déjà liée à un compte ne peut jamais être reprise par un autre.
+    """
+    result = await session.exec(select(Order).where(Order.stripe_payment_intent_id == body.payment_intent_id))
+    order = result.one_or_none()
+    if order is None or order.status == OrderStatus.PENDING:
+        raise HTTPException(status_code=404, detail="Commande introuvable pour ce paiement.")
+    if order.user_id is not None and order.user_id != current_user.id:
+        raise HTTPException(status_code=409, detail="Cette commande est déjà liée à un autre compte.")
+    if order.user_id is None:
+        order.user_id = current_user.id
+        session.add(order)
+        await session.commit()
+    return {"success": True, "order_id": order.id}
 
 
 # ==========================================================================
