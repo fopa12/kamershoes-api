@@ -10,7 +10,8 @@ from sqlmodel import select, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.schemas.product import ProductCreate, ProductRead
-from app.models.product import Product, ProductVariant, ProductCategory
+from app.models.product import Product, ProductVariant
+from app.models.category import Category
 from app.models.order import Order, OrderItem
 from app.models.user import User
 from app.core.db import get_async_session  # Sessions asynchrones Cloud
@@ -50,18 +51,18 @@ class ProductUpdate(BaseModel):
     description_en: Optional[str] = Field(None, max_length=1000)
     material_en: Optional[str] = Field(None, max_length=100)
     origin_en: Optional[str] = Field(None, max_length=100)
-    category: Optional[ProductCategory] = None  # "chaussures", "babouches" ou "sacs"
+    category: Optional[str] = Field(None, max_length=40)  # identifiant d'une catégorie existante
     is_active: Optional[bool] = None            # false = retiré de la vitrine
 
 
 class VariantCreate(BaseModel):
-    size: Optional[int] = Field(None, ge=0, le=100)   # pointure (vide pour un sac)
+    size: Optional[int] = Field(None, ge=0, le=300)   # pointure, ou tour de taille en cm (vide pour un sac)
     color: Optional[str] = Field(None, max_length=50)
     stock: int = Field(0, ge=0, le=100000)
 
 
 class VariantUpdate(BaseModel):
-    size: Optional[int] = Field(None, ge=0, le=100)
+    size: Optional[int] = Field(None, ge=0, le=300)
     color: Optional[str] = Field(None, max_length=50)
     stock: Optional[int] = Field(None, ge=0, le=100000)
 
@@ -113,11 +114,7 @@ async def list_products(
 
         # 1. Filtre par catégorie ("all" = pas de filtre)
         if category and category not in ("all", "None"):
-            try:
-                category_filter = ProductCategory(category)
-            except ValueError:
-                return []  # catégorie inconnue : aucun produit (et non une erreur serveur)
-            statement = statement.where(Product.category == category_filter)
+            statement = statement.where(Product.category == category)
 
         # 2. 🔍 Recherche insensible à la casse (les caractères % et _ saisis sont traités comme du texte)
         if search:
@@ -169,6 +166,16 @@ async def get_single_product_details(
 # 🔐 ADMINISTRATION
 # ==========================================================================
 
+async def _require_category(session: AsyncSession, slug: str) -> None:
+    """Refuse un article rangé dans une catégorie qui n'existe pas."""
+    try:
+        found = await session.execute(select(Category.id).where(Category.slug == slug).limit(1))
+    except Exception as err:
+        raise _service_unavailable(err)
+    if found.first() is None:
+        raise HTTPException(status_code=400, detail="Cette catégorie n'existe pas.")
+
+
 @router.post("/", response_model=ProductRead, status_code=status.HTTP_201_CREATED)
 async def create_product(
     product_in: ProductCreate,
@@ -183,6 +190,8 @@ async def create_product(
     if len(gallery_in) > MAX_GALLERY_PHOTOS:
         raise HTTPException(status_code=400, detail=f"Maximum {MAX_GALLERY_PHOTOS} photos supplémentaires par article.")
     _check_https_urls(gallery_in)
+
+    await _require_category(session, product_in.category)
 
     variants_in = product_in.variants or []
     for variant in variants_in:
@@ -267,6 +276,8 @@ async def update_product(
         if value is None:
             raise HTTPException(status_code=400, detail=f"Le champ « {field_name} » ne peut pas être vide.")
 
+    if "category" in data:
+        await _require_category(session, data["category"])
     if "gallery" in data:
         _check_https_urls(data["gallery"])
     # Une matière ou une origine envoyée vide efface simplement la valeur

@@ -1,15 +1,6 @@
-from enum import Enum
 from typing import List, Optional
 from sqlalchemy import JSON
-from sqlalchemy import Enum as SAEnum
 from sqlmodel import Field, Relationship, SQLModel
-
-
-# 🏷️ Énumération stricte des catégories de votre atelier pour le marché canadien
-class ProductCategory(str, Enum):
-    SHOES = "chaussures"
-    SLIPPERS = "babouches"
-    BAGS = "sacs"
 
 
 class ProductBase(SQLModel):
@@ -27,20 +18,8 @@ class ProductBase(SQLModel):
     description_en: Optional[str] = Field(default=None, max_length=1000)
     material_en: Optional[str] = Field(default=None, max_length=100)
     origin_en: Optional[str] = Field(default=None, max_length=100)
-    # 🎒 Tri automatique des articles.
-    # Par défaut, SQLAlchemy enregistre le NOM de l'énumération (SHOES) et non sa valeur (chaussures).
-    # values_callable + native_enum=False : la base contient les valeurs lisibles
-    # ("chaussures", "babouches", "sacs") dans une colonne texte, comme vos données actuelles.
-    category: ProductCategory = Field(
-        default=ProductCategory.SHOES,
-        index=True,
-        sa_type=SAEnum(
-            ProductCategory,
-            values_callable=lambda enum_cls: [member.value for member in enum_cls],
-            native_enum=False,
-            length=20,
-        ),
-    )
+    # 🎒 Catégorie : identifiant (slug) d'une catégorie de la table « categories », gérée depuis la page de gestion
+    category: str = Field(default="chaussures", index=True, max_length=40)
     is_active: bool = Field(default=True)
 
 
