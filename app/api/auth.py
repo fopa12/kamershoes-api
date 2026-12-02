@@ -1,7 +1,15 @@
 # backend/app/api/auth.py
+import asyncio
+import html
+import smtplib
+from datetime import datetime, timedelta, timezone
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from typing import Optional
 
 import bcrypt
+import jwt
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func
@@ -11,7 +19,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.user import User, UserRole
 from app.schemas.user import UserCreate, UserRead, Token
-from app.core.security import create_access_token
+from app.core.security import create_access_token, SECRET_KEY, ALGORITHM
+from app.core.config import settings
 from app.core.db import get_async_session
 from app.api.deps import get_current_user
 
@@ -110,6 +119,129 @@ async def register(user_in: UserCreate, session: AsyncSession = Depends(get_asyn
     except Exception as err:
         await session.rollback()
         raise _service_unavailable(err)
+
+
+# ==========================================================================
+# 🔑 MOT DE PASSE OUBLIÉ
+# ==========================================================================
+# Le lien envoyé par courriel contient un jeton signé avec une clé DIFFÉRENTE de celle des sessions :
+# il ne peut donc jamais servir à se connecter. Il expire après 30 minutes et devient inutile dès que
+# le mot de passe a changé (il contient une empreinte de l'ancien mot de passe).
+RESET_KEY = SECRET_KEY + ":password-reset"
+RESET_TOKEN_MINUTES = 30
+
+
+def _reset_token(user: User) -> str:
+    payload = {
+        "sub": str(user.id),
+        "pw": user.hashed_password[-12:],
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_MINUTES),
+    }
+    return jwt.encode(payload, RESET_KEY, algorithm=ALGORITHM)
+
+
+def _send_reset_email(recipient: str, name: str, link: str, lang: str) -> None:
+    try:
+        if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
+            raise RuntimeError("SMTP non configuré")
+        safe_name = html.escape(name or "")
+        safe_link = html.escape(link)
+        msg = MIMEMultipart()
+        msg["From"] = f"L'Atelier Kamershoes <{settings.SMTP_USER}>"
+        msg["To"] = recipient
+        if lang == "en":
+            msg["Subject"] = "🔑 Reset your password - Kamershoes Canada"
+            body = f"""
+            <h3>Hello {safe_name},</h3>
+            <p>We received a request to reset your password. Click the button below to choose a new one.
+            This link is valid for {RESET_TOKEN_MINUTES} minutes.</p>
+            <p><a href="{safe_link}" style="background:#09090b;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;display:inline-block">Choose a new password</a></p>
+            <p style="font-size:12px;color:#71717a">If you did not ask for this, simply ignore this email: your password will not change.</p>
+            """
+        else:
+            msg["Subject"] = "🔑 Réinitialisation de votre mot de passe - Kamershoes Canada"
+            body = f"""
+            <h3>Bonjour {safe_name},</h3>
+            <p>Nous avons reçu une demande de réinitialisation de votre mot de passe. Cliquez sur le bouton ci-dessous pour en choisir un nouveau.
+            Ce lien est valable {RESET_TOKEN_MINUTES} minutes.</p>
+            <p><a href="{safe_link}" style="background:#09090b;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;display:inline-block">Choisir un nouveau mot de passe</a></p>
+            <p style="font-size:12px;color:#71717a">Si vous n'êtes pas à l'origine de cette demande, ignorez simplement ce courriel : votre mot de passe ne changera pas.</p>
+            """
+        msg.attach(MIMEText(body, "html"))
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_USER, recipient, msg.as_string())
+        print("📧 [RESET] courriel de réinitialisation envoyé")
+    except Exception as err:
+        print(f"⚠️ [RESET] envoi impossible : {err}")
+
+
+class ForgotPasswordPayload(BaseModel):
+    email: str
+    lang: Optional[str] = "fr"
+
+
+class ResetPasswordPayload(BaseModel):
+    token: str
+    password: str
+
+
+@router.post("/forgot-password")
+async def forgot_password(body: ForgotPasswordPayload, session: AsyncSession = Depends(get_async_session)):
+    """Envoie un lien de réinitialisation. La réponse est toujours la même : elle ne révèle pas si le compte existe."""
+    email = _normalize_email(body.email)
+    lang = "en" if str(body.lang or "").lower().startswith("en") else "fr"
+    try:
+        result = await session.exec(select(User).where(func.lower(User.email) == email))
+        user = result.first()
+    except Exception as err:
+        raise _service_unavailable(err)
+
+    if user and user.is_active:
+        link = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password?token={_reset_token(user)}"
+        await asyncio.to_thread(_send_reset_email, user.email, user.full_name, link, lang)
+    return {"success": True}
+
+
+@router.post("/reset-password")
+async def reset_password(body: ResetPasswordPayload, session: AsyncSession = Depends(get_async_session)):
+    """Enregistre le nouveau mot de passe si le lien est valide, non expiré et jamais utilisé."""
+    invalid = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Lien invalide ou expiré. Demandez un nouveau lien.",
+    )
+    try:
+        payload = jwt.decode(body.token, RESET_KEY, algorithms=[ALGORITHM])
+        user_id = int(payload.get("sub"))
+        fingerprint = str(payload.get("pw"))
+    except (jwt.PyJWTError, TypeError, ValueError):
+        raise invalid
+
+    if len(body.password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Le mot de passe doit contenir au moins {MIN_PASSWORD_LENGTH} caractères.",
+        )
+    if len(body.password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Le mot de passe est trop long (72 octets maximum).",
+        )
+
+    try:
+        user = await session.get(User, user_id)
+        if user is None or not user.is_active or user.hashed_password[-12:] != fingerprint:
+            raise invalid
+        user.hashed_password = hash_password_native(body.password)
+        session.add(user)
+        await session.commit()
+    except HTTPException:
+        raise
+    except Exception as err:
+        await session.rollback()
+        raise _service_unavailable(err)
+    return {"success": True}
 
 
 @router.get("/me")

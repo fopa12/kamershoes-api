@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     GST_HST_NUMBER: str = ""   # numéro de TPS/TVH
     QST_NUMBER: str = ""       # numéro de TVQ (Québec)
 
+    # 🌐 Adresse de la vitrine, utilisée dans le lien du courriel « mot de passe oublié »
+    FRONTEND_URL: str = "https://kamershoes-web.vercel.app"
+
     # Lit aussi un fichier .env local (jamais envoyé sur GitHub) et ignore les variables inconnues
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
