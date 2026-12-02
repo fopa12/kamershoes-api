@@ -13,6 +13,7 @@ from app.models.user import User, UserRole
 from app.schemas.user import UserCreate, UserRead, Token
 from app.core.security import create_access_token
 from app.core.db import get_async_session
+from app.api.deps import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -109,6 +110,17 @@ async def register(user_in: UserCreate, session: AsyncSession = Depends(get_asyn
     except Exception as err:
         await session.rollback()
         raise _service_unavailable(err)
+
+
+@router.get("/me")
+async def read_me(current_user: User = Depends(get_current_user)):
+    """Identité de la personne connectée (affichée dans la barre du site)."""
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "full_name": current_user.full_name,
+        "role": getattr(current_user.role, "value", current_user.role),
+    }
 
 
 @router.post("/login", response_model=Token)
