@@ -12,6 +12,7 @@ from email import encoders
 import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
+from sqlalchemy import delete
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from fpdf import FPDF
@@ -677,6 +678,27 @@ async def list_all_orders_for_admin(
     statement = select(Order).order_by(Order.id.desc())
     results = await session.exec(statement)
     return results.all()
+
+
+@router.delete("/admin/orders/{order_id}")
+async def delete_order_for_admin(
+    order_id: int,
+    session: AsyncSession = Depends(get_async_session),
+    admin: User = Depends(get_current_admin),
+):
+    """Supprime UNE commande (et ses lignes d'articles), par exemple une commande de test. Le stock n'est pas modifié."""
+    order = await session.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Cette commande n'existe pas.")
+    try:
+        await session.execute(delete(OrderItem).where(OrderItem.order_id == order_id))
+        await session.execute(delete(Order).where(Order.id == order_id))
+        await session.commit()
+    except Exception as err:
+        await session.rollback()
+        print(f"⚠️ [SUPPRESSION COMMANDE] {err}")
+        raise HTTPException(status_code=503, detail="Service temporairement indisponible. Réessayez dans un instant.")
+    return {"success": True, "detail": f"Commande ATK-00{order_id} supprimée."}
 
 
 @router.post("/admin/orders/{order_id}/ship")
