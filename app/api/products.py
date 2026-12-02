@@ -45,6 +45,11 @@ class ProductUpdate(BaseModel):
     gallery: Optional[List[str]] = Field(None, max_length=MAX_GALLERY_PHOTOS)  # photos supplémentaires
     material: Optional[str] = Field(None, max_length=100)
     origin: Optional[str] = Field(None, max_length=100)
+    # Textes anglais (facultatifs) : envoyer une chaîne vide pour les effacer
+    name_en: Optional[str] = Field(None, max_length=100)
+    description_en: Optional[str] = Field(None, max_length=1000)
+    material_en: Optional[str] = Field(None, max_length=100)
+    origin_en: Optional[str] = Field(None, max_length=100)
     category: Optional[ProductCategory] = None  # "chaussures", "babouches" ou "sacs"
     is_active: Optional[bool] = None            # false = retiré de la vitrine
 
@@ -193,6 +198,10 @@ async def create_product(
             gallery=gallery_in,
             material=(product_in.material or None),
             origin=(product_in.origin or None),
+            name_en=((product_in.name_en or '').strip() or None),
+            description_en=((product_in.description_en or '').strip() or None),
+            material_en=((product_in.material_en or '').strip() or None),
+            origin_en=((product_in.origin_en or '').strip() or None),
             category=product_in.category,
             is_active=product_in.is_active,
         )
@@ -261,7 +270,7 @@ async def update_product(
     if "gallery" in data:
         _check_https_urls(data["gallery"])
     # Une matière ou une origine envoyée vide efface simplement la valeur
-    for optional_text in ("material", "origin"):
+    for optional_text in ("material", "origin", "name_en", "description_en", "material_en", "origin_en"):
         if optional_text in data and not data[optional_text].strip():
             data[optional_text] = None
 

@@ -29,6 +29,8 @@ class OrderBase(SQLModel):
         sa_type=SAEnum(OrderStatus, native_enum=False, length=50),
     )
     tracking_number: Optional[str] = Field(default=None)  # Numéro de suivi Postes Canada
+    # 🌐 Langue choisie par le client au paiement : « fr » ou « en » (facture PDF et courriels dans cette langue)
+    language: str = Field(default="fr", max_length=5)
     # Identifiant du paiement Stripe (pi_...) : relie la commande à l'argent réellement encaissé
     stripe_payment_intent_id: Optional[str] = Field(default=None, index=True)
 

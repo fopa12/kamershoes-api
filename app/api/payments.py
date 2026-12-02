@@ -50,12 +50,64 @@ def _extract_email(address: Optional[str]) -> Optional[str]:
     return None
 
 
-def _fmt_rate(amount: float, base: float) -> str:
+def _lang(value) -> str:
+    """Langue du client : « en » si elle commence par en, sinon français (valeur par défaut)."""
+    return "en" if str(value or "").strip().lower().startswith("en") else "fr"
+
+
+def _fmt_rate(amount: float, base: float, lang: str = "fr") -> str:
     """Taux effectif en pourcentage, sans zéros inutiles (5 %, 9,975 %, 13 %)."""
     if not base:
         return ""
-    text = f"{amount / base * 100:.3f}".rstrip("0").rstrip(".").replace(".", ",")
-    return f"{text} %"
+    text = f"{amount / base * 100:.3f}".rstrip("0").rstrip(".")
+    if lang == "en":
+        return f"{text}%"
+    return f"{text.replace('.', ',')} %"
+
+
+# 🧾 Textes de la facture PDF dans les deux langues (le PDF n'accepte que le latin-1 : pas d'émojis)
+PDF_TEXT = {
+    "fr": {
+        "tagline": "Confections Artisanales de Maroquinerie de Luxe",
+        "gst": "N° TPS/TVH : {n}",
+        "qst": "N° TVQ : {n}",
+        "invoice": "FACTURE # ATK-00{id}",
+        "date": "Date : {d}",
+        "province": "Province de livraison : {p}",
+        "ship_to": "Livre a : {a}",
+        "description": "Description",
+        "unit": "Prix Unit.",
+        "qty": "Qte",
+        "total_col": "Total CAD",
+        "subtotal": "Sous-total des articles :",
+        "shipping": "Livraison Postes Canada :",
+        "taxes": "Taxes",
+        "total": "TOTAL PAYE (CAD) :",
+        "thanks": "Merci de votre confiance. Conservez cette facture pour vos dossiers.",
+        "colon": " :",
+        "tax_names": {"TPS": "TPS", "TVQ": "TVQ", "TVP": "TVP", "TVH": "TVH"},
+    },
+    "en": {
+        "tagline": "Handcrafted Luxury Leather Goods",
+        "gst": "GST/HST no.: {n}",
+        "qst": "QST no.: {n}",
+        "invoice": "INVOICE # ATK-00{id}",
+        "date": "Date: {d}",
+        "province": "Delivery province: {p}",
+        "ship_to": "Ship to: {a}",
+        "description": "Description",
+        "unit": "Unit price",
+        "qty": "Qty",
+        "total_col": "Total CAD",
+        "subtotal": "Items subtotal:",
+        "shipping": "Canada Post shipping:",
+        "taxes": "Taxes",
+        "total": "TOTAL PAID (CAD):",
+        "thanks": "Thank you for your trust. Please keep this invoice for your records.",
+        "colon": ":",
+        "tax_names": {"TPS": "GST", "TVQ": "QST", "TVP": "PST", "TVH": "HST"},
+    },
+}
 
 
 def _tax_lines(order: Order, taxable_base: float) -> list:
@@ -64,6 +116,8 @@ def _tax_lines(order: Order, taxable_base: float) -> list:
     Recalculé avec les taux de la province ; si le résultat ne correspond pas au montant enregistré
     sur la commande, on affiche une seule ligne « Taxes » avec le montant enregistré.
     """
+    lang = _lang(getattr(order, "language", "fr"))
+    names = PDF_TEXT[lang]["tax_names"]
     recorded = round(float(order.tax_amount or 0), 2)
     try:
         summary = calculate_order_taxes(taxable_base, order.province_code)
@@ -74,48 +128,50 @@ def _tax_lines(order: Order, taxable_base: float) -> list:
         ]
         parts = [(name, round(amount, 2)) for name, amount in parts if amount > 0.004]
         if abs(sum(amount for _, amount in parts) - recorded) <= 0.011:
-            return [(f"{name} ({_fmt_rate(amount, taxable_base)})", amount) for name, amount in parts]
+            return [(f"{names.get(name, name)} ({_fmt_rate(amount, taxable_base, lang)})", amount) for name, amount in parts]
     except Exception as err:
         print(f"⚠️ [FACTURE] détail des taxes indisponible : {err}")
-    return [("Taxes", recorded)] if recorded > 0 else []
+    return [(PDF_TEXT[lang]["taxes"], recorded)] if recorded > 0 else []
 
 
 def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
-    """Génère la facture PDF en mémoire."""
+    """Génère la facture PDF en mémoire, dans la langue choisie par le client."""
+    lang = _lang(getattr(order, "language", "fr"))
+    tx = PDF_TEXT[lang]
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 16)
     pdf.cell(0, 10, "L'ATELIER KAMERSHOES CANADA", ln=True, align="C")
     pdf.set_font("Helvetica", "", 10)
-    pdf.cell(0, 5, "Confections Artisanales de Maroquinerie de Luxe", ln=True, align="C")
+    pdf.cell(0, 5, tx["tagline"], ln=True, align="C")
     if settings.GST_HST_NUMBER:
-        pdf.cell(0, 5, _safe(f"N° TPS/TVH : {settings.GST_HST_NUMBER}"), ln=True, align="C")
+        pdf.cell(0, 5, _safe(tx["gst"].format(n=settings.GST_HST_NUMBER)), ln=True, align="C")
     if settings.QST_NUMBER:
-        pdf.cell(0, 5, _safe(f"N° TVQ : {settings.QST_NUMBER}"), ln=True, align="C")
+        pdf.cell(0, 5, _safe(tx["qst"].format(n=settings.QST_NUMBER)), ln=True, align="C")
     pdf.ln(4)
 
     # Numéro, date et destinataire (l'adresse enregistrée se termine par le courriel, qu'on n'imprime pas)
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, _safe(f"FACTURE # ATK-00{order.id}"), ln=True)
+    pdf.cell(0, 6, _safe(tx["invoice"].format(id=order.id)), ln=True)
     pdf.set_font("Helvetica", "", 10)
     created = getattr(order, "created_at", None)
     if created:
         try:
-            pdf.cell(0, 5, _safe(f"Date : {created.strftime('%Y-%m-%d')}"), ln=True)
+            pdf.cell(0, 5, _safe(tx["date"].format(d=created.strftime("%Y-%m-%d"))), ln=True)
         except Exception:
             pass
-    pdf.cell(0, 5, _safe(f"Province de livraison : {order.province_code}"), ln=True)
+    pdf.cell(0, 5, _safe(tx["province"].format(p=order.province_code)), ln=True)
     address_parts = [part.strip() for part in (order.shipping_address or "").split(",") if "@" not in part]
     if address_parts:
-        pdf.cell(0, 5, _safe("Livre a : " + ", ".join(address_parts)), ln=True)
+        pdf.cell(0, 5, _safe(tx["ship_to"].format(a=", ".join(address_parts))), ln=True)
     pdf.ln(6)
 
     # Tableau des articles
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(110, 7, "Description", border=1)
-    pdf.cell(30, 7, "Prix Unit.", border=1, align="C")
-    pdf.cell(20, 7, "Qte", border=1, align="C")
-    pdf.cell(30, 7, "Total CAD", border=1, align="C")
+    pdf.cell(110, 7, tx["description"], border=1)
+    pdf.cell(30, 7, tx["unit"], border=1, align="C")
+    pdf.cell(20, 7, tx["qty"], border=1, align="C")
+    pdf.cell(30, 7, tx["total_col"], border=1, align="C")
     pdf.ln()
 
     pdf.set_font("Helvetica", "", 10)
@@ -143,16 +199,16 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
         pdf.cell(160, 6, _safe(label), align="R")
         pdf.cell(30, 6, f"{amount:.2f} $", border=1, align="C", ln=True)
 
-    summary_row("Sous-total des articles :", items_sum)
+    summary_row(tx["subtotal"], items_sum)
     if shipping > 0.005:
-        summary_row("Livraison Postes Canada :", shipping)
+        summary_row(tx["shipping"], shipping)
     for label, amount in _tax_lines(order, taxable_base):
-        summary_row(f"{label} :", amount)
-    summary_row("TOTAL PAYE (CAD) :", total, bold=True)
+        summary_row(f"{label}{tx['colon']}", amount)
+    summary_row(tx["total"], total, bold=True)
 
     pdf.ln(6)
     pdf.set_font("Helvetica", "", 8)
-    pdf.cell(0, 5, "Merci de votre confiance. Conservez cette facture pour vos dossiers.", ln=True, align="C")
+    pdf.cell(0, 5, tx["thanks"], ln=True, align="C")
 
     output = pdf.output(dest="S")
     if isinstance(output, str):  # fpdf 1.x renvoie une chaîne latin-1
@@ -176,16 +232,26 @@ def native_send_email(order: Order, cart_snapshot: list, recipient_email: str) -
         msg = MIMEMultipart()
         msg["From"] = f"L'Atelier Kamershoes <{settings.SMTP_USER}>"
         msg["To"] = recipient_email
-        msg["Subject"] = f"🧾 Votre facture de l'Atelier - Commande #ATK-00{order.id}"
-
-        html_body = f"""
-        <h3>Bonjour,</h3>
-        <p>Félicitations, votre commande <b>ATK-00{order.id}</b> a été validée avec succès !</p>
-        <p>Montant total payé : <b>{order.total_amount:.2f} $ CAD</b>.</p>
-        <p>Votre facture officielle détaillée est disponible en pièce jointe au format PDF.</p>
-        <br/>
-        <p>Cordialement,<br/><b>L'Équipe de l'Atelier Kamershoes Canada</b></p>
-        """
+        if _lang(getattr(order, "language", "fr")) == "en":
+            msg["Subject"] = f"🧾 Your invoice from the Workshop - Order #ATK-00{order.id}"
+            html_body = f"""
+            <h3>Hello,</h3>
+            <p>Congratulations, your order <b>ATK-00{order.id}</b> has been successfully confirmed!</p>
+            <p>Total paid: <b>${order.total_amount:.2f} CAD</b>.</p>
+            <p>Your detailed official invoice is attached as a PDF.</p>
+            <br/>
+            <p>Kind regards,<br/><b>The Kamershoes Canada Workshop Team</b></p>
+            """
+        else:
+            msg["Subject"] = f"🧾 Votre facture de l'Atelier - Commande #ATK-00{order.id}"
+            html_body = f"""
+            <h3>Bonjour,</h3>
+            <p>Félicitations, votre commande <b>ATK-00{order.id}</b> a été validée avec succès !</p>
+            <p>Montant total payé : <b>{order.total_amount:.2f} $ CAD</b>.</p>
+            <p>Votre facture officielle détaillée est disponible en pièce jointe au format PDF.</p>
+            <br/>
+            <p>Cordialement,<br/><b>L'Équipe de l'Atelier Kamershoes Canada</b></p>
+            """
         msg.attach(MIMEText(html_body, "html"))
 
         part = MIMEBase("application", "pdf")
@@ -208,19 +274,32 @@ def send_shipping_email(order: Order, recipient_email: str) -> None:
         msg = MIMEMultipart()
         msg["From"] = f"L'Atelier Kamershoes <{settings.SMTP_USER}>"
         msg["To"] = recipient_email
-        msg["Subject"] = f"✈️ Votre colis de l'Atelier est en route ! - Commande #ATK-00{order.id}"
-
-        html_body = f"""
-        <h3>Bonjour,</h3>
-        <p>Les artisans de l'Atelier ont finalisé la confection de votre commande <b>ATK-00{order.id}</b>.</p>
-        <p>Votre colis a été remis à <b>Postes Canada</b> et est officiellement en route vers votre adresse de livraison.</p>
-        <div style="background-color: #faf9f6; padding: 15px; border-radius: 12px; border: 1px solid #f1f0ea; margin: 15px 0;">
-            <p style="margin: 0; font-size: 13px; color: #1c1917;">🚚 <b>Numéro de suivi officiel :</b> <span style="font-family: monospace; color: #e02424; font-weight: bold;">{tracking}</span></p>
-        </div>
-        <p>Vous pouvez utiliser ce numéro directement sur le portail de Postes Canada pour suivre l'acheminement de vos souliers en temps réel.</p>
-        <br/>
-        <p>Merci pour votre confiance,<br/><b>L'Équipe Logistique de l'Atelier Canada</b> 🍁</p>
-        """
+        if _lang(getattr(order, "language", "fr")) == "en":
+            msg["Subject"] = f"✈️ Your parcel from the Workshop is on its way! - Order #ATK-00{order.id}"
+            html_body = f"""
+            <h3>Hello,</h3>
+            <p>Our artisans have finished crafting your order <b>ATK-00{order.id}</b>.</p>
+            <p>Your parcel has been handed to <b>Canada Post</b> and is officially on its way to your delivery address.</p>
+            <div style="background-color: #faf9f6; padding: 15px; border-radius: 12px; border: 1px solid #f1f0ea; margin: 15px 0;">
+                <p style="margin: 0; font-size: 13px; color: #1c1917;">🚚 <b>Official tracking number:</b> <span style="font-family: monospace; color: #e02424; font-weight: bold;">{tracking}</span></p>
+            </div>
+            <p>You can use this number directly on the Canada Post website to follow your parcel in real time.</p>
+            <br/>
+            <p>Thank you for your trust,<br/><b>The Kamershoes Canada Logistics Team</b> 🍁</p>
+            """
+        else:
+            msg["Subject"] = f"✈️ Votre colis de l'Atelier est en route ! - Commande #ATK-00{order.id}"
+            html_body = f"""
+            <h3>Bonjour,</h3>
+            <p>Les artisans de l'Atelier ont finalisé la confection de votre commande <b>ATK-00{order.id}</b>.</p>
+            <p>Votre colis a été remis à <b>Postes Canada</b> et est officiellement en route vers votre adresse de livraison.</p>
+            <div style="background-color: #faf9f6; padding: 15px; border-radius: 12px; border: 1px solid #f1f0ea; margin: 15px 0;">
+                <p style="margin: 0; font-size: 13px; color: #1c1917;">🚚 <b>Numéro de suivi officiel :</b> <span style="font-family: monospace; color: #e02424; font-weight: bold;">{tracking}</span></p>
+            </div>
+            <p>Vous pouvez utiliser ce numéro directement sur le portail de Postes Canada pour suivre l'acheminement de vos souliers en temps réel.</p>
+            <br/>
+            <p>Merci pour votre confiance,<br/><b>L'Équipe Logistique de l'Atelier Canada</b> 🍁</p>
+            """
         msg.attach(MIMEText(html_body, "html"))
 
         _send_email(msg, recipient_email)
@@ -235,11 +314,16 @@ async def _notify_paid(session: AsyncSession, order: Order) -> None:
     if not recipient:
         return
     snapshot = []
+    english = _lang(getattr(order, "language", "fr")) == "en"
     for item in order.items:
         product = await session.get(Product, item.product_id)
+        if product:
+            product_name = (product.name_en or "").strip() or product.name if english else product.name
+        else:
+            product_name = f"Item #{item.product_id}" if english else f"Article #{item.product_id}"
         snapshot.append(
             {
-                "product_name": product.name if product else f"Article #{item.product_id}",
+                "product_name": product_name,
                 "price_snap": item.price_snap,
                 "quantity": item.quantity,
             }
@@ -473,6 +557,7 @@ async def create_payment_intent(
             status=OrderStatus.PENDING,
             tracking_number=None,
             stripe_payment_intent_id=intent["id"],
+            language=_lang(body.get("lang")),
         )
         session.add(new_order)
         await session.flush()

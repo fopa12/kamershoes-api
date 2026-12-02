@@ -22,6 +22,11 @@ class ProductBase(SQLModel):
     # 🧵 Fiche détaillée (facultatif)
     material: Optional[str] = Field(default=None, max_length=100)
     origin: Optional[str] = Field(default=None, max_length=100)
+    # 🇬🇧 Textes en anglais (facultatifs) : s'ils sont vides, le site affiche la version française
+    name_en: Optional[str] = Field(default=None, max_length=100)
+    description_en: Optional[str] = Field(default=None, max_length=1000)
+    material_en: Optional[str] = Field(default=None, max_length=100)
+    origin_en: Optional[str] = Field(default=None, max_length=100)
     # 🎒 Tri automatique des articles.
     # Par défaut, SQLAlchemy enregistre le NOM de l'énumération (SHOES) et non sa valeur (chaussures).
     # values_callable + native_enum=False : la base contient les valeurs lisibles
