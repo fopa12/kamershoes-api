@@ -11,6 +11,7 @@ from app.api.payments import router as payments_router
 from app.api.uploads import router as uploads_router
 from app.api.follows import router as follows_router
 from app.api.categories import router as categories_router
+from app.api.media import router as media_router
 
 # 🔐 La configuration (DATABASE_URL, clés Stripe...) est lue automatiquement depuis les
 # variables d'environnement Vercel par app/core/config.py et app/core/db.py.
@@ -49,6 +50,7 @@ app.include_router(payments_router)
 app.include_router(uploads_router)
 app.include_router(follows_router)
 app.include_router(categories_router)
+app.include_router(media_router)
 
 
 @app.get("/")

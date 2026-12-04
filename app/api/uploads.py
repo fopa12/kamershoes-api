@@ -1,10 +1,12 @@
 # backend/app/api/uploads.py
 import asyncio
 import io
+import time
 from uuid import uuid4
 
 import cloudinary
 import cloudinary.uploader
+import cloudinary.utils
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
 
 from app.core.config import settings
@@ -86,3 +88,22 @@ async def upload_product_image(
         raise HTTPException(status_code=502, detail="L'envoi de l'image a échoué. Réessayez.")
 
     return {"image_url": image_url}
+
+
+@router.post("/video-signature", response_model=dict)
+async def video_upload_signature(admin: User = Depends(get_current_admin)):
+    """
+    Les vidéos sont trop lourdes pour passer par le serveur (limite Vercel ~4,5 Mo) :
+    le navigateur les envoie directement à Cloudinary avec cette signature, valable quelques minutes
+    et réservée à l'administrateur. La clé secrète ne quitte jamais le serveur.
+    """
+    if not (settings.CLOUDINARY_CLOUD_NAME and settings.CLOUDINARY_API_KEY and settings.CLOUDINARY_API_SECRET):
+        raise HTTPException(status_code=503, detail="Le service d'images n'est pas configuré.")
+    params = {"folder": "atelier_canada/videos", "public_id": uuid4().hex, "timestamp": int(time.time())}
+    signature = cloudinary.utils.api_sign_request(params, settings.CLOUDINARY_API_SECRET)
+    return {
+        **params,
+        "signature": signature,
+        "api_key": settings.CLOUDINARY_API_KEY,
+        "cloud_name": settings.CLOUDINARY_CLOUD_NAME,
+    }
