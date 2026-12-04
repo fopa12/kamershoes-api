@@ -19,6 +19,7 @@ class AtelierVideo(SQLModel, table=True):
     title_fr: str = Field(max_length=120)
     title_en: Optional[str] = Field(default=None, max_length=120)
     video_url: str = Field(max_length=500)
+    poster_url: Optional[str] = Field(default=None, max_length=500)  # image de couverture choisie (facultatif)
     created_at: datetime = Field(default_factory=_now, sa_column=Column(DateTime(timezone=True), nullable=False))
 
 

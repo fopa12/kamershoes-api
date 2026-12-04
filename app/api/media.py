@@ -43,6 +43,7 @@ class VideoCreate(BaseModel):
     title_fr: str = Field(min_length=2, max_length=120)
     title_en: Optional[str] = Field(None, max_length=120)
     video_url: str = Field(max_length=500)
+    poster_url: Optional[str] = Field(None, max_length=500)
 
 
 class VideoUpdate(BaseModel):
@@ -60,7 +61,7 @@ class TestimonialCreate(BaseModel):
 
 
 def _video_out(v: AtelierVideo) -> dict:
-    return {"id": v.id, "title_fr": v.title_fr, "title_en": v.title_en, "video_url": v.video_url}
+    return {"id": v.id, "title_fr": v.title_fr, "title_en": v.title_en, "video_url": v.video_url, "poster_url": v.poster_url}
 
 
 def _testimonial_out(t: Testimonial) -> dict:
@@ -89,8 +90,9 @@ async def create_video(
     url = _check_media_url(body.video_url, "video")
     if url is None:
         raise HTTPException(status_code=400, detail="Adresse de la vidéo manquante.")
+    poster = _check_media_url(body.poster_url, "image")
     try:
-        video = AtelierVideo(title_fr=body.title_fr.strip(), title_en=_clean(body.title_en), video_url=url)
+        video = AtelierVideo(title_fr=body.title_fr.strip(), title_en=_clean(body.title_en), video_url=url, poster_url=poster)
         session.add(video)
         await session.commit()
         await session.refresh(video)
