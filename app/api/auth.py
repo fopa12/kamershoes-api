@@ -1,5 +1,6 @@
 # backend/app/api/auth.py
 import asyncio
+import hashlib
 import html
 import smtplib
 from datetime import datetime, timedelta, timezone
@@ -10,9 +11,9 @@ from typing import Optional
 import bcrypt
 import jwt
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -187,11 +188,67 @@ class ResetPasswordPayload(BaseModel):
     password: str
 
 
+# 🛡️ Limites anti-abus pour « mot de passe oublié » (comptées en base : elles tiennent même si le serveur redémarre)
+RESET_PER_EMAIL_HOUR = 3      # e-mails envoyés à une même adresse, par heure
+RESET_PER_EMAIL_MINUTE = 1    # et au plus un par minute
+RESET_PER_IP_HOUR = 10        # demandes depuis une même connexion, par heure
+
+
+def _client_ip(request: Request) -> str:
+    """Adresse du visiteur (derrière Vercel, elle est dans X-Forwarded-For)."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "")
+    return (ip or "inconnue")[:64]
+
+
+async def _reset_allowed(session: AsyncSession, email: str, ip: str) -> bool:
+    """Compte la demande et dit si on peut envoyer l'e-mail. En cas d'erreur de base, on refuse l'envoi (prudence)."""
+    email_hash = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    try:
+        await session.execute(text("DELETE FROM reset_requests WHERE created_at < now() - interval '1 day'"))
+        row = (await session.execute(
+            text(
+                "SELECT "
+                "(SELECT count(*) FROM reset_requests WHERE email_hash = :h AND created_at > now() - interval '1 hour') AS email_hour, "
+                "(SELECT count(*) FROM reset_requests WHERE email_hash = :h AND created_at > now() - interval '1 minute') AS email_minute, "
+                "(SELECT count(*) FROM reset_requests WHERE ip = :ip AND created_at > now() - interval '1 hour') AS ip_hour"
+            ),
+            {"h": email_hash, "ip": ip},
+        )).one()
+        if row.ip_hour >= RESET_PER_IP_HOUR:
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Trop de demandes. Réessayez dans une heure.",
+            )
+        allowed = row.email_hour < RESET_PER_EMAIL_HOUR and row.email_minute < RESET_PER_EMAIL_MINUTE
+        # On enregistre toute demande (même refusée) pour que l'insistance ne serve à rien
+        await session.execute(
+            text("INSERT INTO reset_requests (email_hash, ip) VALUES (:h, :ip)"),
+            {"h": email_hash, "ip": ip},
+        )
+        await session.commit()
+        return allowed
+    except HTTPException:
+        raise
+    except Exception as err:
+        await session.rollback()
+        print(f"💥 Erreur limite mot de passe oublié : {err}")
+        return False
+
+
 @router.post("/forgot-password")
-async def forgot_password(body: ForgotPasswordPayload, session: AsyncSession = Depends(get_async_session)):
+async def forgot_password(
+    body: ForgotPasswordPayload,
+    request: Request,
+    session: AsyncSession = Depends(get_async_session),
+):
     """Envoie un lien de réinitialisation. La réponse est toujours la même : elle ne révèle pas si le compte existe."""
     email = _normalize_email(body.email)
     lang = "en" if str(body.lang or "").lower().startswith("en") else "fr"
+    # Trop de demandes pour cette adresse : réponse identique, mais aucun e-mail n'est envoyé
+    if not await _reset_allowed(session, email, _client_ip(request)):
+        return {"success": True}
     try:
         result = await session.exec(select(User).where(func.lower(User.email) == email))
         user = result.first()
