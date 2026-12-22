@@ -18,7 +18,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from fpdf import FPDF
 
 from app.core.config import settings
-from app.core.taxes import calculate_order_taxes
+from app.core.taxes import CANADIAN_TAX_RATES, calculate_order_taxes
+from app.core.invoice_assets import asset_path
 from app.core.stockmaster_sync import sync_order
 from app.models.product import Product, ProductVariant
 from app.models.order import Order, OrderItem, OrderStatus
@@ -33,6 +34,12 @@ router = APIRouter(prefix="/payments", tags=["Payments"])
 
 EMAIL_RE = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
 POSTAL_RE = re.compile(r"^[A-Z]\d[A-Z]\d[A-Z]\d$")
+# 🇨🇦 Première lettre du code postal -> province(s) possibles (X : Territoires du Nord-Ouest ou Nunavut)
+POSTAL_PROVINCES = {
+    "A": ("NL",), "B": ("NS",), "C": ("PE",), "E": ("NB",), "G": ("QC",), "H": ("QC",), "J": ("QC",),
+    "K": ("ON",), "L": ("ON",), "M": ("ON",), "N": ("ON",), "P": ("ON",), "R": ("MB",), "S": ("SK",),
+    "T": ("AB",), "V": ("BC",), "X": ("NT", "NU"), "Y": ("YT",),
+}
 
 
 # ==========================================================================
@@ -70,46 +77,65 @@ def _fmt_rate(amount: float, base: float, lang: str = "fr") -> str:
 # 🧾 Textes de la facture PDF dans les deux langues (le PDF n'accepte que le latin-1 : pas d'émojis)
 PDF_TEXT = {
     "fr": {
-        "tagline": "Confections Artisanales de Maroquinerie de Luxe",
+        "address": "Winnipeg (Manitoba), Canada",
+        "tagline": "Maroquinerie artisanale faite main à Douala",
         "gst": "N° TPS/TVH : {n}",
         "qst": "N° TVQ : {n}",
-        "invoice": "FACTURE # ATK-00{id}",
-        "date": "Date : {d}",
-        "province": "Province de livraison : {p}",
-        "ship_to": "Livre a : {a}",
-        "description": "Description",
-        "unit": "Prix Unit.",
-        "qty": "Qte",
-        "total_col": "Total CAD",
-        "subtotal": "Sous-total des articles :",
-        "shipping": "Livraison Postes Canada :",
+        "invoice": "FACTURE",
+        "no": "N°",
+        "date": "Date",
+        "client": "Client",
+        "ship_to": "Livraison",
+        "province": "Province",
+        "item": "Article",
+        "size": "Variante",
+        "qty": "Qté",
+        "unit": "Prix unit.",
+        "amount": "Montant",
+        "subtotal": "Sous-total",
+        "shipping": "Livraison Postes Canada",
         "taxes": "Taxes",
-        "total": "TOTAL PAYE (CAD) :",
-        "thanks": "Merci de votre confiance. Conservez cette facture pour vos dossiers.",
-        "colon": " :",
+        "total": "TOTAL PAYÉ",
+        "paid": "Payée par carte bancaire (Stripe)",
+        "thanks": "Merci pour votre confiance ! Conservez cette facture pour vos dossiers.",
         "tax_names": {"TPS": "TPS", "TVQ": "TVQ", "TVP": "TVP", "TVH": "TVH"},
     },
     "en": {
-        "tagline": "Handcrafted Luxury Leather Goods",
-        "gst": "GST/HST no.: {n}",
-        "qst": "QST no.: {n}",
-        "invoice": "INVOICE # ATK-00{id}",
-        "date": "Date: {d}",
-        "province": "Delivery province: {p}",
-        "ship_to": "Ship to: {a}",
-        "description": "Description",
-        "unit": "Unit price",
+        "address": "Winnipeg (Manitoba), Canada",
+        "tagline": "Handcrafted leather goods made in Douala",
+        "gst": "GST/HST No.: {n}",
+        "qst": "QST No.: {n}",
+        "invoice": "INVOICE",
+        "no": "No.",
+        "date": "Date",
+        "client": "Customer",
+        "ship_to": "Ship to",
+        "province": "Province",
+        "item": "Item",
+        "size": "Variant",
         "qty": "Qty",
-        "total_col": "Total CAD",
-        "subtotal": "Items subtotal:",
-        "shipping": "Canada Post shipping:",
+        "unit": "Unit price",
+        "amount": "Amount",
+        "subtotal": "Subtotal",
+        "shipping": "Canada Post shipping",
         "taxes": "Taxes",
-        "total": "TOTAL PAID (CAD):",
-        "thanks": "Thank you for your trust. Please keep this invoice for your records.",
-        "colon": ":",
+        "total": "TOTAL PAID",
+        "paid": "Paid by card (Stripe)",
+        "thanks": "Thank you for your trust! Please keep this invoice for your records.",
         "tax_names": {"TPS": "GST", "TVQ": "QST", "TVP": "PST", "TVH": "HST"},
     },
 }
+
+GOLD = (176, 138, 58)        # or du logo Kamershoes
+GOLD_LIGHT = (247, 241, 226)
+
+
+def _money(amount: float, lang: str = "fr") -> str:
+    """1 234,56 $ en français, $1,234.56 en anglais."""
+    text = f"{float(amount or 0):,.2f}"
+    if lang == "en":
+        return f"${text}"
+    return f"{text.replace(',', ' ').replace('.', ',')} $"
 
 
 def _tax_lines(order: Order, taxable_base: float) -> list:
@@ -130,50 +156,103 @@ def _tax_lines(order: Order, taxable_base: float) -> list:
         ]
         parts = [(name, round(amount, 2)) for name, amount in parts if amount > 0.004]
         if abs(sum(amount for _, amount in parts) - recorded) <= 0.011:
-            return [(f"{names.get(name, name)} ({_fmt_rate(amount, taxable_base, lang)})", amount) for name, amount in parts]
+            rates = CANADIAN_TAX_RATES[str(order.province_code).upper()]
+            nominal = {"TPS": rates["tps"], "TVQ": rates["tvp"], "TVP": rates["tvp"], "TVH": rates["tvh"]}
+            # Taux officiel de la province (13 %, 9,975 %), et non un taux recalculé à partir du montant arrondi
+            return [(f"{names.get(name, name)} ({_fmt_rate(nominal[name], 1, lang)})", amount) for name, amount in parts]
     except Exception as err:
         print(f"⚠️ [FACTURE] détail des taxes indisponible : {err}")
     return [(PDF_TEXT[lang]["taxes"], recorded)] if recorded > 0 else []
 
 
+def _fit(pdf: FPDF, text: str, width: float) -> str:
+    """Raccourcit un texte (avec « ... ») pour qu'il tienne dans une colonne du tableau."""
+    text = _safe(text)
+    if pdf.get_string_width(text) <= width - 2:
+        return text
+    while text and pdf.get_string_width(text + "...") > width - 2:
+        text = text[:-1]
+    return text.rstrip() + "..."
+
+
 def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
-    """Génère la facture PDF en mémoire, dans la langue choisie par le client."""
+    """Génère la facture PDF en mémoire, dans la langue choisie par le client (logo, drapeau, couleurs de la marque)."""
     lang = _lang(getattr(order, "language", "fr"))
     tx = PDF_TEXT[lang]
-    pdf = FPDF()
+    pdf = FPDF(format="Letter")
+    pdf.set_auto_page_break(True, margin=20)
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, "L'ATELIER KAMERSHOES CANADA", ln=True, align="C")
-    pdf.set_font("Helvetica", "", 10)
-    pdf.cell(0, 5, tx["tagline"], ln=True, align="C")
-    if settings.GST_HST_NUMBER:
-        pdf.cell(0, 5, _safe(tx["gst"].format(n=settings.GST_HST_NUMBER)), ln=True, align="C")
-    if settings.QST_NUMBER:
-        pdf.cell(0, 5, _safe(tx["qst"].format(n=settings.QST_NUMBER)), ln=True, align="C")
-    pdf.ln(4)
+    right = pdf.w - pdf.r_margin
 
-    # Numéro, date et destinataire (l'adresse enregistrée se termine par le courriel, qu'on n'imprime pas)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, _safe(tx["invoice"].format(id=order.id)), ln=True)
+    # ---- En-tête : logo à gauche, nom de la marque, drapeau à droite
+    top = pdf.get_y()
+    text_x = pdf.l_margin
+    logo = asset_path("logo")
+    if logo:
+        pdf.image(logo, x=pdf.l_margin, y=top, h=30)
+        text_x = pdf.l_margin + 30 * 319 / 401 + 6  # largeur réelle du logo (319 x 401 px) + marge
+    flag = asset_path("flag")
+    if flag:
+        pdf.image(flag, x=right - 20, y=top + 2, w=20)
+
+    pdf.set_xy(text_x, top + 4)
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.set_text_color(*GOLD)
+    pdf.cell(0, 9, "Kamershoes Canada", ln=1)
+    pdf.set_text_color(60, 60, 60)
     pdf.set_font("Helvetica", "", 10)
+    lines = [tx["address"], tx["tagline"]]
+    if settings.GST_HST_NUMBER:
+        lines.append(tx["gst"].format(n=settings.GST_HST_NUMBER))
+    if settings.QST_NUMBER:
+        lines.append(tx["qst"].format(n=settings.QST_NUMBER))
+    for line in lines:
+        pdf.set_x(text_x)
+        pdf.cell(0, 5, _safe(line), ln=1)
+    pdf.set_text_color(0, 0, 0)
+
+    # Filet doré sous l'en-tête
+    pdf.set_y(max(pdf.get_y(), top + 32))
+    pdf.set_draw_color(*GOLD)
+    pdf.set_line_width(0.6)
+    pdf.line(pdf.l_margin, pdf.get_y(), right, pdf.get_y())
+    pdf.set_line_width(0.2)
+    pdf.set_draw_color(0, 0, 0)
+
+    # ---- Titre et informations de la commande
+    pdf.ln(5)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 9, _safe(tx["invoice"]), ln=1)
+    pdf.set_font("Helvetica", "", 10)
+
+    # L'adresse enregistrée : « nom, rue, ville, code postal, courriel » (le courriel n'est pas imprimé)
+    parts = [part.strip() for part in (order.shipping_address or "").split(",") if part.strip() and "@" not in part]
+    customer = parts[0] if parts else ""
+    street = ", ".join(parts[1:])
+    province = CANADIAN_TAX_RATES.get(str(order.province_code or "").upper(), {}).get("province_name", "")
+    info = [(tx["no"], f"ATK-00{order.id}")]
     created = getattr(order, "created_at", None)
     if created:
         try:
-            pdf.cell(0, 5, _safe(tx["date"].format(d=created.strftime("%Y-%m-%d"))), ln=True)
+            info.append((tx["date"], created.strftime("%Y-%m-%d")))
         except Exception:
             pass
-    pdf.cell(0, 5, _safe(tx["province"].format(p=order.province_code)), ln=True)
-    address_parts = [part.strip() for part in (order.shipping_address or "").split(",") if "@" not in part]
-    if address_parts:
-        pdf.cell(0, 5, _safe(tx["ship_to"].format(a=", ".join(address_parts))), ln=True)
-    pdf.ln(6)
+    if customer:
+        info.append((tx["client"], customer))
+    if street:
+        info.append((tx["ship_to"], street))
+    info.append((tx["province"], f"{province} ({order.province_code})" if province else order.province_code))
+    for label, value in info:
+        pdf.cell(35, 5, _safe(label))
+        pdf.cell(0, 5, _fit(pdf, value, right - pdf.get_x()), ln=1)
 
-    # Tableau des articles
+    # ---- Tableau des articles
+    pdf.ln(5)
+    widths = [92, 25, 15, 32, right - pdf.l_margin - 164]
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(110, 7, tx["description"], border=1)
-    pdf.cell(30, 7, tx["unit"], border=1, align="C")
-    pdf.cell(20, 7, tx["qty"], border=1, align="C")
-    pdf.cell(30, 7, tx["total_col"], border=1, align="C")
+    pdf.set_fill_color(*GOLD_LIGHT)
+    for width, head, align in zip(widths, [tx["item"], tx["size"], tx["qty"], tx["unit"], tx["amount"]], "LCCRR"):
+        pdf.cell(width, 8, _safe(head), border="B", align=align, fill=1)
     pdf.ln()
 
     pdf.set_font("Helvetica", "", 10)
@@ -182,35 +261,50 @@ def local_generate_pdf(order: Order, cart_snapshot: list) -> bytes:
         price = float(entry.get("price_snap") or 0)
         qty = int(entry.get("quantity") or 0)
         items_sum += price * qty
-        pdf.cell(110, 7, _safe(entry.get("product_name")), border=1)
-        pdf.cell(30, 7, f"{price:.2f} $", border=1, align="C")
-        pdf.cell(20, 7, str(qty), border=1, align="C")
-        pdf.cell(30, 7, f"{price * qty:.2f} $", border=1, align="C")
-        pdf.ln()
+        pdf.cell(widths[0], 7, _fit(pdf, entry.get("product_name"), widths[0]))
+        pdf.cell(widths[1], 7, _fit(pdf, entry.get("size") or "-", widths[1]), align="C")
+        pdf.cell(widths[2], 7, str(qty), align="C")
+        pdf.cell(widths[3], 7, _safe(_money(price, lang)), align="R")
+        pdf.cell(widths[4], 7, _safe(_money(price * qty, lang)), align="R", ln=1)
+    pdf.set_draw_color(220, 220, 220)
+    pdf.line(pdf.l_margin, pdf.get_y(), right, pdf.get_y())
+    pdf.set_draw_color(0, 0, 0)
 
     # Livraison = total payé - taxes - articles (aucune colonne en base : les anciennes commandes affichent 0)
     total = round(float(order.total_amount or 0), 2)
     shipping = max(round(total - float(order.tax_amount or 0) - items_sum, 2), 0.0)
     taxable_base = round(items_sum + shipping, 2)
 
-    # Récapitulatif
-    pdf.ln(4)
-
-    def summary_row(label: str, amount: float, bold: bool = False) -> None:
-        pdf.set_font("Helvetica", "B" if bold else "", 10)
-        pdf.cell(160, 6, _safe(label), align="R")
-        pdf.cell(30, 6, f"{amount:.2f} $", border=1, align="C", ln=True)
-
-    summary_row(tx["subtotal"], items_sum)
+    # ---- Totaux, alignés à droite
+    pdf.ln(3)
+    rows = [(tx["subtotal"], items_sum)]
     if shipping > 0.005:
-        summary_row(tx["shipping"], shipping)
-    for label, amount in _tax_lines(order, taxable_base):
-        summary_row(f"{label}{tx['colon']}", amount)
-    summary_row(tx["total"], total, bold=True)
+        rows.append((tx["shipping"], shipping))
+    rows += _tax_lines(order, taxable_base)
+    x = pdf.l_margin + 90
+    label_w = 62
+    for label, amount in rows:
+        pdf.set_x(x)
+        pdf.cell(label_w, 6, _safe(label), align="R")
+        pdf.cell(0, 6, _safe(_money(amount, lang)), align="R", ln=1)
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_x(x)
+    pdf.cell(label_w, 9, _safe(tx["total"]), align="R", border="T")
+    pdf.cell(0, 9, _safe(_money(total, lang) + " CAD"), align="R", border="T", ln=1)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(90, 90, 90)
+    pdf.set_x(x)
+    pdf.cell(0, 6, _safe(tx["paid"]), align="R", ln=1)
+    pdf.set_text_color(0, 0, 0)
 
-    pdf.ln(6)
+    # ---- Remerciements
+    pdf.ln(10)
+    pdf.set_font("Helvetica", "I", 9)
+    pdf.cell(0, 5, _safe(tx["thanks"]), align="C", ln=1)
     pdf.set_font("Helvetica", "", 8)
-    pdf.cell(0, 5, tx["thanks"], ln=True, align="C")
+    pdf.set_text_color(*GOLD)
+    pdf.cell(0, 5, "kamershoes-web.vercel.app", align="C", ln=1)
+    pdf.set_text_color(0, 0, 0)
 
     output = pdf.output(dest="S")
     if isinstance(output, str):  # fpdf 1.x renvoie une chaîne latin-1
@@ -323,9 +417,14 @@ async def _notify_paid(session: AsyncSession, order: Order) -> None:
             product_name = (product.name_en or "").strip() or product.name if english else product.name
         else:
             product_name = f"Item #{item.product_id}" if english else f"Article #{item.product_id}"
+        variant = await session.get(ProductVariant, item.variant_id)
+        size = ""
+        if variant is not None:
+            size = " / ".join(str(v) for v in (variant.size, variant.color) if v not in (None, ""))
         snapshot.append(
             {
                 "product_name": product_name,
+                "size": size,
                 "price_snap": item.price_snap,
                 "quantity": item.quantity,
             }
@@ -527,6 +626,9 @@ async def create_payment_intent(
         raise HTTPException(status_code=400, detail="Un des champs de livraison est trop long.")
     if not POSTAL_RE.match(postal_code):
         raise HTTPException(status_code=400, detail="Le code postal canadien doit comporter 6 caractères (ex : H3B1A7).")
+    # Les taxes dépendent de la province : elle doit correspondre au code postal de livraison
+    if province_code.upper() not in POSTAL_PROVINCES.get(postal_code[0], ()):
+        raise HTTPException(status_code=400, detail="Le code postal ne correspond pas à la province choisie.")
     if not EMAIL_RE.match(customer_email):
         raise HTTPException(status_code=400, detail="Adresse courriel invalide.")
 
