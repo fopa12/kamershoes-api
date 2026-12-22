@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     # 🌐 Adresse de la vitrine, utilisée dans le lien du courriel « mot de passe oublié »
     FRONTEND_URL: str = "https://kamershoes-web.vercel.app"
 
+    # 🔗 StockMaster (gestion des stocks) : chaque commande payée y est envoyée, signée.
+    # Laisser vide pour désactiver. Le secret doit être IDENTIQUE à KAMERSHOES_WEBHOOK_SECRET côté StockMaster.
+    STOCKMASTER_URL: str = ""            # ex. https://stockmaster-chi.vercel.app
+    STOCKMASTER_WEBHOOK_SECRET: str = ""
+
     # Lit aussi un fichier .env local (jamais envoyé sur GitHub) et ignore les variables inconnues
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

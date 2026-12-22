@@ -19,6 +19,7 @@ from fpdf import FPDF
 
 from app.core.config import settings
 from app.core.taxes import calculate_order_taxes
+from app.core.stockmaster_sync import sync_order
 from app.models.product import Product, ProductVariant
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.user import User
@@ -332,6 +333,19 @@ async def _notify_paid(session: AsyncSession, order: Order) -> None:
     await asyncio.to_thread(native_send_email, order, snapshot, recipient)
 
 
+async def _sync_stockmaster(session: AsyncSession, order: Order) -> Tuple[bool, str]:
+    """🔗 Prévient StockMaster qu'une commande est payée (retrait du stock à Winnipeg). Ne bloque jamais la commande."""
+    try:
+        products, variants = {}, {}
+        for item in order.items:
+            products[item.product_id] = await session.get(Product, item.product_id)
+            variants[item.variant_id] = await session.get(ProductVariant, item.variant_id)
+        return await sync_order(order, products, variants, _extract_email(order.shipping_address))
+    except Exception as err:
+        print(f"⚠️ [STOCKMASTER] ATK-00{order.id} non synchronisée : {err}")
+        return False, str(err)
+
+
 async def _finalize_paid_order(session: AsyncSession, intent) -> Tuple[Optional[Order], bool]:
     """
     Transforme une commande « En attente de paiement » en commande payée, une fois le paiement
@@ -633,6 +647,7 @@ async def confirm_order(
 
     if newly_paid:
         await _notify_paid(session, order)
+        await _sync_stockmaster(session, order)
 
     return {"success": True, "order_id": order.id, "status": order.status.value}
 
@@ -699,6 +714,24 @@ async def delete_order_for_admin(
         print(f"⚠️ [SUPPRESSION COMMANDE] {err}")
         raise HTTPException(status_code=503, detail="Service temporairement indisponible. Réessayez dans un instant.")
     return {"success": True, "detail": f"Commande ATK-00{order_id} supprimée."}
+
+
+@router.post("/admin/orders/{order_id}/sync-stockmaster")
+async def resync_order_with_stockmaster(
+    order_id: int,
+    session: AsyncSession = Depends(get_async_session),
+    admin: User = Depends(get_current_admin),
+):
+    """🔗 Renvoie une commande payée à StockMaster (si l'envoi automatique a échoué). Sans risque de doublon."""
+    order = await session.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Cette commande n'existe pas.")
+    if order.status in (OrderStatus.PENDING, OrderStatus.CANCELLED):
+        raise HTTPException(status_code=409, detail="Seules les commandes payées sont envoyées à StockMaster.")
+    ok, detail = await _sync_stockmaster(session, order)
+    if not ok:
+        raise HTTPException(status_code=502, detail=f"StockMaster : {detail}")
+    return {"success": True, "detail": detail}
 
 
 @router.post("/admin/orders/{order_id}/ship")
@@ -789,6 +822,7 @@ async def stripe_webhook(
             order, newly_paid = await _finalize_paid_order(session, intent)
             if order is not None and newly_paid:
                 await _notify_paid(session, order)
+                await _sync_stockmaster(session, order)
         except Exception as err:
             await session.rollback()
             print(f"💥 [WEBHOOK] Échec de la finalisation : {err}")
