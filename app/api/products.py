@@ -14,6 +14,7 @@ from app.models.product import Product, ProductVariant
 from app.models.category import Category
 from app.models.order import Order, OrderItem
 from app.models.user import User
+from app.core.config import settings
 from app.core.db import get_async_session  # Sessions asynchrones Cloud
 from app.api.deps import get_current_admin  # Dépendance de sécurité RBAC
 
@@ -430,8 +431,15 @@ async def purge_entire_warehouse_history(
 ):
     """
     💥 REMISE À ZÉRO TOTALE : commandes, lignes de commande, variantes et produits.
-    Irréversible. Exige ?confirm=PURGE-TOUT pour éviter tout appel accidentel.
+    Irréversible. PROCÉDURE TECHNIQUE : refusée tant que ALLOW_PURGE n'est pas activé sur le serveur,
+    puis exige encore ?confirm=PURGE-TOUT et un compte administrateur.
     """
+    if not settings.ALLOW_PURGE:
+        print(f"⛔ Purge totale refusée (ALLOW_PURGE désactivé), demandée par l'administrateur id={admin.id}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Purge désactivée sur ce serveur : procédure technique réservée (variable ALLOW_PURGE).",
+        )
     if confirm != PURGE_CONFIRMATION:
         raise HTTPException(
             status_code=400,

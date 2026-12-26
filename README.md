@@ -47,7 +47,7 @@ Le site couvre tout le parcours : découvrir les modèles, choisir sa taille, pa
 | **Comptes** | Inscription, connexion, **mot de passe oublié par e-mail** (lien valable 30 minutes, utilisable une seule fois, demandes limitées). |
 | **L'Atelier** | Page de vidéos de fabrication et de témoignages clients, hébergés sur Cloudinary. |
 | **Gestion (admin)** | Produits, variantes et stock, catégories, photos et vidéos sur Cloudinary (vidéos envoyées directement avec une signature), suivi des commandes et expédition avec numéro de suivi, abonnés. |
-| **Intégration StockMaster** | Chaque commande payée est envoyée à [StockMaster](https://github.com/fopa12/stockmaster) par un message **signé HMAC-SHA256 et horodaté**. Elle y devient une vente facturée et retire le stock de l'entrepôt de Winnipeg. |
+| **Intégration StockMaster** | Chaque commande payée est envoyée à [StockMaster](https://github.com/fopa12/stockmaster) par un message **signé HMAC-SHA256 et horodaté**. Elle y devient une vente facturée et retire le stock de l'entrepôt de Winnipeg. **En retour**, chaque arrivage, transfert ou inventaire à Winnipeg met à jour le stock du site automatiquement (message signé lui aussi). |
 
 ### Décisions techniques
 
@@ -72,6 +72,7 @@ flowchart LR
   A --> M[Cloudinary<br/>photos et vidéos]
   A --> E[E-mails SMTP<br/>factures PDF]
   A -- "commande payée<br/>(signée HMAC)" --> K[StockMaster<br/>gestion des stocks]
+  K -- "stock de Winnipeg<br/>(signé HMAC)" --> A
 ```
 
 | Couche | Technologies |
@@ -118,6 +119,8 @@ npm run dev                      # site sur http://localhost:5173
 - [x] Comptes, mot de passe oublié, historique des commandes
 - [x] Espace de gestion : produits, stock, médias, expéditions
 - [x] Connexion à StockMaster (commandes payées signées HMAC)
+- [x] Stock du site mis à jour automatiquement par StockMaster (Winnipeg)
+- [x] Purge totale retirée de l'interface : procédure technique protégée (`ALLOW_PURGE`, `purge.py`)
 - [ ] Tests automatisés et intégration continue
 - [ ] Nom de domaine, pages légales, paiements réels
 
@@ -141,7 +144,7 @@ The site covers the whole journey: browse the models, pick a size, pay securely 
 | **Accounts** | Sign-up, login, **password reset by email** (30-minute single-use link, rate-limited). |
 | **The Workshop** | Craft videos and customer testimonials, hosted on Cloudinary. |
 | **Admin** | Products, variants and stock, categories, photos and videos on Cloudinary (signed direct video uploads), order tracking and shipping with tracking number, followers. |
-| **StockMaster integration** | Every paid order is sent to [StockMaster](https://github.com/fopa12/stockmaster) as an **HMAC-SHA256 signed, timestamped** message, where it becomes an invoiced sale and decrements Winnipeg stock. |
+| **StockMaster integration** | Every paid order is sent to [StockMaster](https://github.com/fopa12/stockmaster) as an **HMAC-SHA256 signed, timestamped** message, where it becomes an invoiced sale and decrements Winnipeg stock. **In return**, every Winnipeg receipt, transfer or stock count updates the store stock automatically (also signed). |
 
 ### Engineering highlights
 
@@ -175,6 +178,8 @@ The architecture diagram, screenshots and setup steps are in the French section 
 - [x] Accounts, password reset, order history
 - [x] Admin area: products, stock, media, shipping
 - [x] StockMaster integration (HMAC-signed paid orders)
+- [x] Store stock updated automatically from StockMaster (Winnipeg)
+- [x] Full wipe removed from the UI: guarded technical procedure (`ALLOW_PURGE`, `purge.py`)
 - [ ] Automated tests and continuous integration
 - [ ] Custom domain, legal pages, live payments
 

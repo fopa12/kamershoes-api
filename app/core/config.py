@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     # Laisser vide pour désactiver. Le secret doit être IDENTIQUE à KAMERSHOES_WEBHOOK_SECRET côté StockMaster.
     STOCKMASTER_URL: str = ""            # ex. https://stockmaster-chi.vercel.app
     STOCKMASTER_WEBHOOK_SECRET: str = ""
+    # Le même secret sert dans l'autre sens : StockMaster renvoie ici le stock de Winnipeg
+    # (route /integrations/stockmaster/stock).
+
+    # 💥 Purge totale du catalogue (route /products/purge/all-history) : DÉSACTIVÉE par défaut.
+    # Procédure technique seulement : mettre ALLOW_PURGE=true sur Vercel le temps de l'opération,
+    # puis la retirer aussitôt. Le bouton a été retiré de l'espace Gestion.
+    ALLOW_PURGE: bool = False
 
     # Lit aussi un fichier .env local (jamais envoyé sur GitHub) et ignore les variables inconnues
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
