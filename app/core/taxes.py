@@ -16,7 +16,7 @@ CANADIAN_TAX_RATES: Dict[str, TaxRate] = {
     "MB": {"province_name": "Manitoba", "tps": 0.05, "tvp": 0.07, "tvh": 0.0, "total_rate": 0.12},
     "NB": {"province_name": "Nouveau-Brunswick", "tps": 0.0, "tvp": 0.0, "tvh": 0.15, "total_rate": 0.15},
     "NL": {"province_name": "Terre-Neuve-et-Labrador", "tps": 0.0, "tvp": 0.0, "tvh": 0.15, "total_rate": 0.15},
-    "NS": {"province_name": "Nouvelle-Écosse", "tps": 0.0, "tvp": 0.0, "tvh": 0.15, "total_rate": 0.15},
+    "NS": {"province_name": "Nouvelle-Écosse", "tps": 0.0, "tvp": 0.0, "tvh": 0.14, "total_rate": 0.14},  # TVH 14 % depuis le 1er avril 2025
     "PE": {"province_name": "Île-du-Prince-Édouard", "tps": 0.0, "tvp": 0.0, "tvh": 0.15, "total_rate": 0.15},
     "SK": {"province_name": "Saskatchewan", "tps": 0.05, "tvp": 0.06, "tvh": 0.0, "total_rate": 0.11},
     "YT": {"province_name": "Yukon", "tps": 0.05, "tvp": 0.0, "tvh": 0.0, "total_rate": 0.05},

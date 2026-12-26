@@ -9,15 +9,26 @@ from app.models.product import Product
 from app.core.db import get_async_session
 from typing import List
 
+from app.api.deps import get_current_user
+from app.models.user import User
+
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
 @router.get("/history", response_model=List[Order])
-async def get_orders_history(session: AsyncSession = Depends(get_async_session)):
+async def get_orders_history(
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_user),  # 🔐 connexion obligatoire
+):
     """
-    Récupère toutes les commandes enregistrées dans PostgreSQL pour l'historique d'audit.
+    Historique des commandes du client CONNECTÉ, et uniquement les siennes.
+    (Les commandes de tous les clients sont réservées à l'administrateur : GET /payments/admin/orders.)
     """
     try:
-        statement = select(Order).order_by(Order.created_at.desc())
+        statement = (
+            select(Order)
+            .where(Order.user_id == current_user.id)
+            .order_by(Order.created_at.desc())
+        )
         result = await session.execute(statement)
         orders = result.scalars().all()
         return orders
