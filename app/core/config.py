@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # Le même secret sert dans l'autre sens : StockMaster renvoie ici le stock de Winnipeg
     # (route /integrations/stockmaster/stock).
 
+    # 🔗 ClientFlow (CRM) : chaque commande payée y crée ou complète la fiche du client.
+    # Laisser vide pour désactiver. Le secret doit être IDENTIQUE à KAMERSHOES_WEBHOOK_SECRET côté ClientFlow.
+    CLIENTFLOW_URL: str = ""
+    CLIENTFLOW_WEBHOOK_SECRET: str = ""
+
     # 💥 Purge totale du catalogue (route /products/purge/all-history) : DÉSACTIVÉE par défaut.
     # Procédure technique seulement : mettre ALLOW_PURGE=true sur Vercel le temps de l'opération,
     # puis la retirer aussitôt. Le bouton a été retiré de l'espace Gestion.

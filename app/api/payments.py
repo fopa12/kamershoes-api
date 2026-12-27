@@ -20,6 +20,7 @@ from fpdf import FPDF
 from app.core.config import settings
 from app.core.taxes import CANADIAN_TAX_RATES, calculate_order_taxes
 from app.core.invoice_assets import asset_path
+from app.core.clientflow_sync import cancel_customer_order, sync_customer_order
 from app.core.stockmaster_sync import sync_order
 from app.models.product import Product, ProductVariant
 from app.models.order import Order, OrderItem, OrderStatus
@@ -433,13 +434,21 @@ async def _notify_paid(session: AsyncSession, order: Order) -> None:
 
 
 async def _sync_stockmaster(session: AsyncSession, order: Order) -> Tuple[bool, str]:
-    """🔗 Prévient StockMaster qu'une commande est payée (retrait du stock à Winnipeg). Ne bloque jamais la commande."""
+    """
+    🔗 Prévient StockMaster (retrait du stock à Winnipeg) et ClientFlow (fiche du client) qu'une commande est payée.
+    Les deux envois partent en même temps et ne bloquent jamais la commande. Le résultat renvoyé est celui de StockMaster.
+    """
     try:
         products, variants = {}, {}
         for item in order.items:
             products[item.product_id] = await session.get(Product, item.product_id)
             variants[item.variant_id] = await session.get(ProductVariant, item.variant_id)
-        return await sync_order(order, products, variants, _extract_email(order.shipping_address))
+        email = _extract_email(order.shipping_address)
+        (ok, detail), (_, crm_detail) = await asyncio.gather(
+            sync_order(order, products, variants, email),
+            sync_customer_order(order, products, variants, email),
+        )
+        return ok, f"{detail} | ClientFlow : {crm_detail}"
     except Exception as err:
         print(f"⚠️ [STOCKMASTER] ATK-00{order.id} non synchronisée : {err}")
         return False, str(err)
@@ -807,6 +816,7 @@ async def delete_order_for_admin(
     order = await session.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Cette commande n'existe pas.")
+    was_paid = order.status not in (OrderStatus.PENDING, OrderStatus.CANCELLED)
     try:
         await session.execute(delete(OrderItem).where(OrderItem.order_id == order_id))
         await session.execute(delete(Order).where(Order.id == order_id))
@@ -815,6 +825,8 @@ async def delete_order_for_admin(
         await session.rollback()
         print(f"⚠️ [SUPPRESSION COMMANDE] {err}")
         raise HTTPException(status_code=503, detail="Service temporairement indisponible. Réessayez dans un instant.")
+    if was_paid:
+        await cancel_customer_order(order_id)  # l'achat sort aussi de l'historique du client dans ClientFlow
     return {"success": True, "detail": f"Commande ATK-00{order_id} supprimée."}
 
 
